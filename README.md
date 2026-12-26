@@ -25,11 +25,11 @@ bsql --version
 
 | Flag | Meaning |
 | --- | --- |
-| `--dialect <postgres\|sqlite\|snowflake\|bigquery>` | Override dialect (default `postgres`, or `bsql.toml`) |
+| `--dialect <postgres\|sqlite\|snowflake\|bigquery>` | Override dialect. `bsql fmt` defaults to `postgres`. `bsql lint` defaults to `postgres`, or `dialect` in `bsql.toml` |
 | `--format <text\|tty\|diff\|json\|sarif>` | Diagnostic or diff output |
-| `--config <path>` | Load `bsql.toml` (defaults to `./bsql.toml` when present) |
-| `--check` | Exit `1` when files would change or have findings; do not rewrite |
-| `--diff` | Print a unified diff and exit `1` when files would change |
+| `--config <path>` | Load `bsql.toml` for `bsql lint` (defaults to `./bsql.toml` when present). `bsql fmt` does not read `bsql.toml` |
+| `--check` | `bsql fmt`: exit `1` when files would change; do not rewrite |
+| `--diff` | `bsql fmt`: print a unified diff and exit `1` when files would change |
 | `--fix` | Apply safe lint fixes |
 
 `bsql fmt` reprints SQL from the lossless CST. Files are rewritten in place only when the formatted text differs. `--diff` prints `--- <path>` / `+++ <path>` hunks. Comments, string literals, quoted identifiers, and dbt/Jinja tags stay intact.
@@ -69,7 +69,7 @@ select_rules = []
 exclude_rules = ["BSQL006"]
 ```
 
-CLI `--dialect` overrides config. Empty `select_rules` enables every rule. `exclude_rules` always wins. `BSQL000` stays enabled unless it is listed in `exclude_rules`.
+`bsql.toml` and `--config` apply to `bsql lint`. `bsql fmt` uses `--dialect` (default `postgres`) and a fixed indent of 4 spaces. `indent_width` in `bsql.toml` sets the tab-expansion width for `BSQL004` fixes. CLI `--dialect` overrides config. Empty `select_rules` enables every rule. `exclude_rules` always wins. `BSQL000` stays enabled unless it is listed in `exclude_rules`.
 
 Inline suppression:
 
