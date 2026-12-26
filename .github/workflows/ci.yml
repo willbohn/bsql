@@ -71,3 +71,32 @@ jobs:
           set -e
           test "$status" -eq 2
           grep -F "unknown flag" bogus.err
+
+          printf 'select 1;\n' | ./bsql fmt - | grep -F "SELECT 1;"
+          set +e
+          printf 'select 1;\n' | ./bsql fmt --check -
+          check_status=$?
+          printf 'select 1;\n' | ./bsql fmt --diff - > fmt.diff
+          diff_status=$?
+          set -e
+          test "$check_status" -eq 1
+          test "$diff_status" -eq 1
+          grep -F -- "--- stdin" fmt.diff
+          grep -F "SELECT 1;" fmt.diff
+
+          tmp=$(mktemp -d)
+          for pair in \
+            "postgres:tests/fixtures/postgres.sql" \
+            "sqlite:tests/fixtures/sqlite.sql" \
+            "snowflake:tests/fixtures/snowflake.sql" \
+            "bigquery:tests/fixtures/bigquery.sql" \
+            "postgres:tests/fixtures/dbt_jinja.sql"
+          do
+            dialect=${pair%%:*}
+            src=${pair#*:}
+            dest="$tmp/$(basename "$src")"
+            cp "$src" "$dest"
+            ./bsql fmt --dialect "$dialect" "$dest"
+            ./bsql fmt --check --dialect "$dialect" "$dest"
+            ./bsql fmt --diff --dialect "$dialect" "$dest"
+          done
