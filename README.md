@@ -33,7 +33,7 @@ Options:
 GitHub Code Scanning:
 
 ```yaml
-- run: bsql lint --format sarif models > bsql.sarif || test $? -eq 1
+- run: bsql lint --format sarif models/*.sql > bsql.sarif || test $? -eq 1
 - uses: github/codeql-action/upload-sarif@v3
   with:
     sarif_file: bsql.sarif
