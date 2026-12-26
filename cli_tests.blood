@@ -120,7 +120,7 @@ test "invalid dialect and format fail" {
 test "run exit codes and output" {
     provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
         assert run(["--version"]) == 0
-        assert std.sys.Stdio.Capture.stdout_text()? == "bsql 0.1.0-dev\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "bsql 0.1.0\n"
 
         std.sys.Stdio.Capture.clear_stdout()
         assert run(["--help"]) == 0
