@@ -1,0 +1,160 @@
+namespace bsql
+
+/// Concrete syntax node class. Trivia stays on leaf tokens so the tree is lossless.
+@derive(Copy, Eq)
+pub enum NodeKind {
+    File,
+    Statement,
+    ErrorNode,
+    WithClause,
+    Cte,
+    SelectStmt,
+    SetOpStmt,
+    CreateStmt,
+    InsertStmt,
+    UpdateStmt,
+    DeleteStmt,
+    JinjaNode,
+    SelectClause,
+    SelectItem,
+    Alias,
+    FromClause,
+    TableRef,
+    JoinClause,
+    WhereClause,
+    GroupByClause,
+    HavingClause,
+    QualifyClause,
+    WindowClause,
+    OrderByClause,
+    OrderItem,
+    LimitClause,
+    ReturningClause,
+    OnConflictClause,
+    BinaryExpr,
+    UnaryExpr,
+    CallExpr,
+    CastExpr,
+    CaseExpr,
+    WhenBranch,
+    ParenExpr,
+    SubqueryExpr,
+    WindowSpec,
+    PathExpr,
+    IndexExpr,
+    StarExpr,
+    LiteralExpr,
+    IdentExpr,
+    ParamExpr,
+    TypeName,
+    ArgList,
+}
+
+/// Child of a CST node: a token index or a nested node index.
+@derive(Copy, Eq)
+pub enum ChildRef {
+    Token(u32),
+    Node(u32),
+}
+
+/// Flat, index-addressed CST node. Children live in `Cst.children[child_start..]`.
+@derive(Copy, Eq)
+pub struct CstNode {
+    pub kind: NodeKind,
+    pub span: Span,
+    pub child_start: u32,
+    pub child_len: u32,
+}
+
+/// Lossless concrete syntax tree: tokens, nodes, and a packed child list.
+pub struct Cst {
+    pub tokens: Vec<Token>,
+    pub nodes: Vec<CstNode>,
+    pub children: Vec<ChildRef>,
+    pub root: u32,
+}
+
+/// Parser diagnostic. `message` is a static string.
+pub struct ParseDiagnostic {
+    pub span: Span,
+    pub message: str,
+}
+
+/// Full parse of one source string: a CST plus diagnostics.
+pub struct ParseResult {
+    pub cst: Cst,
+    pub diagnostics: Vec<ParseDiagnostic>,
+}
+
+/// Reconstruct source text by concatenating leaf tokens under `cst.root` in pre-order.
+pub fn Cst.reconstruct(cst: Cst, src: str) -> str {
+    let out = ""
+    let leaves = cst.leaf_token_indices()
+    for idx in leaves {
+        if cst.tokens.get_cloned(idx.to_u64()) is .Some(tok) {
+            out.push(token_text(src, tok))
+        }
+    }
+    out
+}
+
+/// Pre-order leaf `Token` indices under `cst.root`.
+pub fn Cst.leaf_token_indices(cst: Cst) -> Vec<u32> {
+    let out: Vec<u32> = []
+    walk_leaves(cst, cst.root, mut out)
+    out
+}
+
+/// True when `cst.nodes` contains at least one node of `kind`.
+pub fn Cst.has_kind(cst: Cst, kind: NodeKind) -> bool {
+    for n in cst.nodes {
+        if n.kind == kind { return true }
+    }
+    false
+}
+
+/// Count nodes of `kind`.
+pub fn Cst.count_kind(cst: Cst, kind: NodeKind) -> u64 {
+    let n: u64 = 0
+    for node in cst.nodes {
+        if node.kind == kind { n += 1 }
+    }
+    n
+}
+
+priv fn walk_leaves(cst: Cst, root: u32, mut out: Vec<u32>) {
+    let nodes: Vec<u32> = []
+    let child_i: Vec<u32> = []
+    nodes.push(root)
+    child_i.push(0)
+    let guard: u64 = 0
+    let limit = cst.children.len() + cst.nodes.len() + 1
+    while !nodes.is_empty() && guard < limit * 4 + 8 {
+        let top = nodes.len() - 1
+        let nidx = if nodes.get_cloned(top) is .Some(v) { v } else { 0 }
+        let i = if child_i.get_cloned(top) is .Some(v) { v } else { 0 }
+        if cst.nodes.get_cloned(nidx.to_u64()) is .Some(node) {
+            if i >= node.child_len {
+                let _ = nodes.pop() ?? 0
+                let _ = child_i.pop() ?? 0
+            } else {
+                let _ = child_i.pop() ?? 0
+                child_i.push(i + 1)
+                let at = node.child_start.to_u64() + i.to_u64()
+                if cst.children.get_cloned(at) is .Some(child) {
+                    match child {
+                        .Token(t) => out.push(t),
+                        .Node(n) => {
+                            nodes.push(n)
+                            child_i.push(0)
+                        },
+                    }
+                }
+            }
+        } else {
+            let _ = nodes.pop() ?? 0
+            let _ = child_i.pop() ?? 0
+        }
+        guard += 1
+    }
+}

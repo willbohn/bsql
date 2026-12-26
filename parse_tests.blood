@@ -1,0 +1,348 @@
+namespace bsql
+
+priv fn find_kind(cst: Cst, kind: NodeKind) -> Option<u32> {
+    for i in 0..cst.nodes.len() {
+        if cst.nodes.get_cloned(i) is .Some(n) {
+            if n.kind == kind { return .Some(i.to_u32()) }
+        }
+    }
+    .None
+}
+
+priv fn child_nodes(cst: Cst, idx: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if cst.nodes.get_cloned(idx.to_u64()) is .Some(n) {
+        let i: u32 = 0
+        while i < n.child_len {
+            let at = n.child_start.to_u64() + i.to_u64()
+            if cst.children.get_cloned(at) is .Some(ch) {
+                if ch is .Node(k) { out.push(k) }
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn node_kind_at(cst: Cst, idx: u32) -> Option<NodeKind> {
+    if cst.nodes.get_cloned(idx.to_u64()) is .Some(n) { .Some(n.kind) } else { .None }
+}
+
+priv fn nested_parens(inner: str, levels: u64) -> str {
+    let src = ""
+    let i: u64 = 0
+    while i < levels {
+        src.push("(")
+        i += 1
+    }
+    src.push(inner)
+    i = 0
+    while i < levels {
+        src.push(")")
+        i += 1
+    }
+    src
+}
+
+priv fn nested_struct(levels: u64) -> str {
+    let src = "SELECT CAST(x AS "
+    let i: u64 = 0
+    while i < levels {
+        src.push("STRUCT<")
+        i += 1
+    }
+    src.push("INT64")
+    i = 0
+    while i < levels {
+        src.push(">")
+        i += 1
+    }
+    src.push(")")
+    src
+}
+
+priv fn dialect_at_parse(i: u64) -> Dialect {
+    match i % 4 {
+        0 => .Postgres,
+        1 => .Sqlite,
+        2 => .Snowflake,
+        _ => .BigQuery,
+    }
+}
+
+priv fn assert_leaf_order(cst: Cst) {
+    let leaves = cst.leaf_token_indices()
+    assert leaves.len() == cst.tokens.len()
+    for i in 0..leaves.len() {
+        assert leaves[i].to_u64() == i
+    }
+}
+
+priv fn assert_lossless_parse(src: str, dialect: Dialect) -> ParseResult {
+    let r = parse(src, dialect)
+    assert r.cst.reconstruct(src) == src
+    assert_leaf_order(r.cst)
+    r
+}
+
+priv fn assert_clean_parse(src: str, dialect: Dialect) -> ParseResult {
+    let r = assert_lossless_parse(src, dialect)
+    assert r.diagnostics.is_empty()
+    r
+}
+
+test "fixture files parse cleanly and reconstruct" {
+    provide { std.sys.SystemFs } {
+        let files = [
+            ("tests/fixtures/postgres.sql", Dialect.Postgres),
+            ("tests/fixtures/sqlite.sql", Dialect.Sqlite),
+            ("tests/fixtures/snowflake.sql", Dialect.Snowflake),
+            ("tests/fixtures/bigquery.sql", Dialect.BigQuery),
+            ("tests/fixtures/dbt_jinja.sql", Dialect.Postgres),
+        ]
+        for pair in files {
+            let text = std.sys.Fs.read_text(pair.0)?
+            let r = assert_clean_parse(text, pair.1)
+            assert r.cst.has_kind(.File)
+            assert r.cst.has_kind(.Statement)
+        }
+    }
+}
+
+test "empty trivia and semicolon sources are lossless" {
+    let _ = assert_clean_parse("", .Postgres)
+    let _ = assert_clean_parse("   \n-- hi\n", .Sqlite)
+    let _ = assert_clean_parse(";", .Snowflake)
+}
+
+test "core statement types produce expected nodes" {
+    let sel = assert_clean_parse("SELECT DISTINCT a, b AS c FROM t WHERE a = 1 GROUP BY a HAVING a > 0 ORDER BY a DESC NULLS LAST LIMIT 10 OFFSET 2", .Postgres)
+    assert sel.cst.has_kind(.SelectStmt)
+    assert sel.cst.has_kind(.SelectClause)
+    assert sel.cst.has_kind(.FromClause)
+    assert sel.cst.has_kind(.WhereClause)
+    assert sel.cst.has_kind(.GroupByClause)
+    assert sel.cst.has_kind(.HavingClause)
+    assert sel.cst.has_kind(.OrderByClause)
+    assert sel.cst.has_kind(.LimitClause)
+
+    let cte = assert_clean_parse("WITH RECURSIVE c(x) AS (SELECT 1) SELECT * FROM c", .Postgres)
+    assert cte.cst.has_kind(.WithClause)
+    assert cte.cst.has_kind(.Cte)
+
+    let setop = assert_clean_parse("SELECT 1 UNION ALL SELECT 2 INTERSECT SELECT 2 EXCEPT SELECT 3", .Postgres)
+    assert setop.cst.has_kind(.SetOpStmt)
+
+    let ins = assert_clean_parse("INSERT INTO t (a, b) VALUES (1, 2), (3, 4)", .Sqlite)
+    assert ins.cst.has_kind(.InsertStmt)
+
+    let upd = assert_clean_parse("UPDATE t SET a = 1, b = 2 WHERE a = 3", .Sqlite)
+    assert upd.cst.has_kind(.UpdateStmt)
+
+    let del = assert_clean_parse("DELETE FROM t WHERE a = 1", .Sqlite)
+    assert del.cst.has_kind(.DeleteStmt)
+
+    let crt = assert_clean_parse("CREATE OR REPLACE TEMP TABLE t (id integer, name text)", .Postgres)
+    assert crt.cst.has_kind(.CreateStmt)
+
+    let view = assert_clean_parse("CREATE VIEW v AS SELECT 1 AS n", .Postgres)
+    assert view.cst.has_kind(.CreateStmt)
+}
+
+test "joins and table refs parse" {
+    let r = assert_clean_parse("SELECT * FROM a INNER JOIN b ON a.id = b.id LEFT OUTER JOIN c USING (id) CROSS JOIN d NATURAL JOIN e", .Postgres)
+    assert r.cst.has_kind(.JoinClause)
+    assert r.cst.count_kind(.JoinClause) >= 4
+}
+
+test "Pratt precedence nests multiply inside add" {
+    let r = assert_clean_parse("SELECT 1 + 2 * 3", .Postgres)
+    assert r.cst.has_kind(.BinaryExpr)
+    assert r.cst.count_kind(.BinaryExpr) == 2
+    let r2 = assert_clean_parse("SELECT (1 + 2) * 3", .Postgres)
+    assert r2.cst.has_kind(.ParenExpr)
+    let r3 = assert_clean_parse("SELECT NOT a AND b OR c", .Postgres)
+    assert r3.cst.has_kind(.UnaryExpr)
+    let r4 = assert_clean_parse("SELECT CASE WHEN a = 1 THEN 2 ELSE 3 END", .Postgres)
+    assert r4.cst.has_kind(.CaseExpr)
+    assert r4.cst.has_kind(.WhenBranch)
+}
+
+test "postgres dialect features parse" {
+    let r = assert_clean_parse("SELECT DISTINCT ON (u.id) u.meta->>'email', u.meta->'prefs' FROM users u WHERE u.id = $1 AND u.meta @> '{}' AND u.tags ?| ARRAY['a'] AND name ILIKE 'a%' ORDER BY u.id", .Postgres)
+    assert r.cst.has_kind(.CastExpr) || r.cst.has_kind(.BinaryExpr)
+    let casted = assert_clean_parse("SELECT '{}'::jsonb, x::integer FROM t", .Postgres)
+    assert casted.cst.has_kind(.CastExpr)
+    let lat = assert_clean_parse("SELECT * FROM t, LATERAL (SELECT 1 AS n) s", .Postgres)
+    assert lat.cst.has_kind(.FromClause)
+    let ret = assert_clean_parse("INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET a = 2 RETURNING a", .Postgres)
+    assert ret.cst.has_kind(.OnConflictClause)
+    assert ret.cst.has_kind(.ReturningClause)
+    let filt = assert_clean_parse("SELECT count(*) FILTER (WHERE a > 0) OVER (PARTITION BY b ORDER BY c) FROM t", .Postgres)
+    assert filt.cst.has_kind(.CallExpr)
+    assert filt.cst.has_kind(.WindowSpec)
+}
+
+test "sqlite dialect features parse" {
+    let r = assert_clean_parse("SELECT a FROM t WHERE a GLOB 'x*' AND b = ? AND c = ?1 AND d = :name AND e = @name AND f = $$name", .Sqlite)
+    assert r.cst.has_kind(.ParamExpr)
+    let crt = assert_clean_parse("CREATE TABLE t (id integer PRIMARY KEY, v text) WITHOUT ROWID STRICT", .Sqlite)
+    assert crt.cst.has_kind(.CreateStmt)
+    let conf = assert_clean_parse("INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO NOTHING RETURNING id", .Sqlite)
+    assert conf.cst.has_kind(.OnConflictClause)
+    assert conf.cst.has_kind(.ReturningClause)
+}
+
+test "snowflake dialect features parse" {
+    let r = assert_clean_parse("SELECT payload:customer.name, payload:\"raw\", payload:items[0].sku, v::string FROM t WHERE a ILIKE 'x' QUALIFY row_number() OVER (ORDER BY a) = 1", .Snowflake)
+    assert r.cst.has_kind(.PathExpr)
+    assert r.cst.has_kind(.QualifyClause)
+    assert r.cst.has_kind(.CastExpr)
+    let star = assert_clean_parse("SELECT * EXCLUDE (a) RENAME (b AS c) FROM t", .Snowflake)
+    assert star.cst.has_kind(.StarExpr)
+    let named = assert_clean_parse("SELECT * FROM TABLE(FLATTEN(input => payload:items))", .Snowflake)
+    assert named.cst.has_kind(.CallExpr)
+}
+
+test "bigquery dialect features parse" {
+    let r = assert_clean_parse("SELECT * EXCEPT (a) REPLACE (b AS c) FROM `proj.ds.tbl` WHERE id = @id QUALIFY ROW_NUMBER() OVER (ORDER BY id) = 1", .BigQuery)
+    assert r.cst.has_kind(.StarExpr)
+    assert r.cst.has_kind(.QualifyClause)
+    assert r.cst.has_kind(.ParamExpr)
+    let types = assert_clean_parse("SELECT SAFE_CAST(x AS INT64), CAST(y AS STRUCT<n INT64, m STRING>), CAST(z AS ARRAY<INT64>) FROM t", .BigQuery)
+    assert types.cst.has_kind(.CastExpr)
+    assert types.cst.has_kind(.TypeName)
+}
+
+test "dbt jinja in statements clauses and expressions" {
+    let r = assert_clean_parse("{{ config(materialized='table') }}\nWITH src AS (SELECT * FROM {{ source('raw', 'events') }})\nSELECT {{ dbt_utils.star(ref('stg')) }}, id FROM src\n{% if is_incremental() %}\nWHERE updated_at > (SELECT max(updated_at) FROM {{ this }})\n{% endif %}", .Postgres)
+    assert r.cst.has_kind(.JinjaNode)
+    assert r.cst.count_kind(.JinjaNode) >= 4
+    let expr = assert_clean_parse("SELECT {{ ref('dim_users') }} AS users_ref WHERE id = {{ var('id') }}", .Postgres)
+    assert expr.cst.has_kind(.JinjaNode)
+}
+
+test "error recovery keeps later statements and all bytes" {
+    let src = "SELECT FROM; SELECT 1 AS n; INSERT INTO"
+    let r = assert_lossless_parse(src, .Postgres)
+    assert !r.diagnostics.is_empty()
+    assert r.cst.has_kind(.ErrorNode) || r.cst.has_kind(.SelectStmt)
+    assert r.cst.count_kind(.Statement) >= 2
+    let r2 = assert_lossless_parse("SELECT 1 +; SELECT 2", .Sqlite)
+    assert r2.cst.reconstruct("SELECT 1 +; SELECT 2") == "SELECT 1 +; SELECT 2"
+    let r3 = assert_lossless_parse("((((", .Snowflake)
+    assert r3.cst.reconstruct("((((") == "(((("
+    let r4 = assert_lossless_parse(";;; SELECT 1", .BigQuery)
+    assert r4.cst.has_kind(.SelectStmt)
+}
+
+test "malformed inputs never trap and stay lossless" {
+    let samples = [
+        "",
+        "'",
+        "\"",
+        "SELECT",
+        "SELECT FROM WHERE",
+        "WITH AS ()",
+        "INSERT",
+        "UPDATE SET",
+        "DELETE",
+        "CREATE",
+        "((((SELECT",
+        "SELECT CASE WHEN",
+        "{{",
+        "{%",
+        "/*",
+        "SELECT * FROM",
+        "1 + + +",
+        "SELECT )(",
+        "@@@",
+        ":::",
+    ]
+    for s in samples {
+        let _ = assert_lossless_parse(s, .Postgres)
+        let _ = assert_lossless_parse(s, .Sqlite)
+        let _ = assert_lossless_parse(s, .Snowflake)
+        let _ = assert_lossless_parse(s, .BigQuery)
+    }
+}
+
+test "randomized lossless parse covers 64 generated cases" {
+    let pieces = [
+        "SELECT", " 1", " a", " FROM t", " WHERE a = 1", " AND b = 2",
+        "\n", "  ", ",", " AS x", " UNION ALL SELECT 2",
+        "{{ ref('x') }}", "{% if x %}", "{% endif %}",
+        "((", "))", " + ", " * ", "'s'", "$1", "?",
+        "::::", ";;;", ")))", "(((",
+    ]
+    let trial: u64 = 0
+    while trial < 64 {
+        let src = ""
+        let i: u64 = 0
+        while i < 12 {
+            let idx = (trial * 17 + i * 5 + 3) % pieces.len()
+            src.push(pieces[idx])
+            i += 1
+        }
+        let _ = assert_lossless_parse(src, dialect_at_parse(trial))
+        trial += 1
+    }
+}
+
+test "prefix NOT binds looser than comparison and BETWEEN" {
+    let eq = assert_clean_parse("SELECT NOT a = b", .Postgres)
+    let .Some(u) = find_kind(eq.cst, .UnaryExpr) else {
+        assert false
+        return
+    }
+    let ukids = child_nodes(eq.cst, u)
+    assert ukids.len() == 1
+    assert node_kind_at(eq.cst, ukids[0]) == .Some(.BinaryExpr)
+
+    let bt = assert_clean_parse("SELECT NOT a BETWEEN 1 AND 2", .Postgres)
+    let .Some(u2) = find_kind(bt.cst, .UnaryExpr) else {
+        assert false
+        return
+    }
+    let bkids = child_nodes(bt.cst, u2)
+    assert bkids.len() == 1
+    assert node_kind_at(bt.cst, bkids[0]) == .Some(.BinaryExpr)
+}
+
+test "star EXCEPT without paren is a set operation" {
+    for d in [Dialect.Postgres, Dialect.Sqlite, Dialect.Snowflake, Dialect.BigQuery] {
+        let r = assert_clean_parse("SELECT * EXCEPT SELECT 2", d)
+        assert r.cst.has_kind(.SetOpStmt)
+        assert r.cst.has_kind(.StarExpr)
+    }
+    let mods = assert_clean_parse("SELECT * EXCEPT (a) FROM t", .BigQuery)
+    assert mods.cst.has_kind(.StarExpr)
+}
+
+test "deep nesting stays lossless and does not overflow" {
+    let q = nested_parens("SELECT 1", 600)
+    let src_q = "SELECT * FROM $q"
+    let _ = assert_lossless_parse(src_q, .Postgres)
+    let from = nested_parens("t", 600)
+    let src_from = "SELECT * FROM $from"
+    let _ = assert_lossless_parse(src_from, .Sqlite)
+    let types = nested_struct(600)
+    let _ = assert_lossless_parse(types, .BigQuery)
+    let deeper = nested_parens("SELECT 1", 900)
+    let _ = assert_lossless_parse(deeper, .Snowflake)
+}
+
+test "parse runs inside Arena" {
+    provide { std.mem.Arena } {
+        let scratch: [u64] = std.slice.new(4, 0)
+        let want: u64 = 4
+        assert scratch.len() == want
+        let src = "SELECT a, b FROM t WHERE a = 1"
+        let r = parse(src, .Postgres)
+        assert r.diagnostics.is_empty()
+        assert r.cst.reconstruct(src) == src
+        assert_leaf_order(r.cst)
+        let bad = parse("SELECT FROM", .Sqlite)
+        assert bad.cst.reconstruct("SELECT FROM") == "SELECT FROM"
+    }
+}

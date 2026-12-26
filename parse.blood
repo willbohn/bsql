@@ -1,0 +1,1768 @@
+namespace bsql
+
+const MAX_PARSE_DEPTH: u64 = 256
+
+priv struct Parser {
+    src: str,
+    dialect: Dialect,
+    tokens: Vec<Token>,
+    pos: u64,
+    nodes: Vec<CstNode>,
+    children: Vec<ChildRef>,
+    diagnostics: Vec<ParseDiagnostic>,
+    kids: Vec<ChildRef>,
+    kids_stack: Vec<Vec<ChildRef>>,
+    kind_stack: Vec<NodeKind>,
+    start_stack: Vec<u32>,
+    depth: u64,
+}
+
+/// Parse `src` for `dialect` into a lossless CST. Never traps on arbitrary input.
+pub fn parse(src: str, dialect: Dialect) -> ParseResult {
+    let lexed = lex(src, dialect)
+    let diagnostics: Vec<ParseDiagnostic> = []
+    for d in lexed.diagnostics {
+        diagnostics.push(ParseDiagnostic { span: d.span, message: d.message.clone() })
+    }
+    let p = Parser {
+        src: src.clone(),
+        dialect,
+        tokens: lexed.tokens,
+        pos: 0,
+        nodes: [],
+        children: [],
+        diagnostics,
+        kids: [],
+        kids_stack: [],
+        kind_stack: [],
+        start_stack: [],
+        depth: 0,
+    }
+    p.parse_file()
+}
+
+priv fn Parser.parse_file(move p: Parser) -> ParseResult {
+    p.start(.File)
+    p.eat_trivia()
+    let guard: u64 = 0
+    while !p.at_eof() && guard < p.tokens.len() + 2 {
+        let before = p.pos
+        p.parse_statement()
+        if p.pos == before {
+            p.recover_one("unexpected token")
+        }
+        guard += 1
+    }
+    p.eat_trivia()
+    while p.pos < p.tokens.len() {
+        p.recover_one("unexpected trailing token")
+    }
+    let root = p.finish()
+    ParseResult {
+        cst: Cst {
+            tokens: p.tokens,
+            nodes: p.nodes,
+            children: p.children,
+            root,
+        },
+        diagnostics: p.diagnostics,
+    }
+}
+
+priv fn Parser.parse_statement(mut p: Parser) {
+    if p.depth >= MAX_PARSE_DEPTH {
+        p.recover_stmt("nesting too deep")
+        return
+    }
+    p.depth += 1
+    p.start(.Statement)
+    p.eat_trivia()
+    if p.at_eof() {
+        let _ = p.finish()
+        p.depth -= 1
+        return
+    }
+    if p.at_kind(.Semi) {
+        p.bump()
+        let _ = p.finish()
+        p.depth -= 1
+        return
+    }
+    if p.at_jinja() {
+        p.parse_jinja_node()
+        if p.at_kind(.Semi) { p.bump() }
+        let _ = p.finish()
+        p.depth -= 1
+        return
+    }
+    if p.at_error_tok() {
+        p.recover_one("lexer error token")
+        if p.at_kind(.Semi) { p.bump() }
+        let _ = p.finish()
+        p.depth -= 1
+        return
+    }
+    if p.at_kw("WITH") {
+        p.parse_with_clause()
+        p.parse_after_with()
+    } else if p.at_kw("SELECT") || p.at_kw("TABLE") || p.at_kind(.LParen) {
+        p.parse_query_expr()
+    } else if p.at_kw("CREATE") {
+        p.parse_create()
+    } else if p.at_kw("INSERT") {
+        p.parse_insert()
+    } else if p.at_kw("UPDATE") {
+        p.parse_update()
+    } else if p.at_kw("DELETE") {
+        p.parse_delete()
+    } else {
+        p.recover_stmt("expected statement")
+    }
+    if p.at_kind(.Semi) { p.bump() }
+    let _ = p.finish()
+    p.depth -= 1
+}
+
+priv fn Parser.parse_after_with(mut p: Parser) {
+    p.eat_between_jinja()
+    if p.at_kw("SELECT") || p.at_kw("TABLE") || p.at_kind(.LParen) {
+        p.parse_query_expr()
+    } else if p.at_kw("INSERT") {
+        p.parse_insert()
+    } else if p.at_kw("UPDATE") {
+        p.parse_update()
+    } else if p.at_kw("DELETE") {
+        p.parse_delete()
+    } else if p.at_jinja() {
+        p.parse_jinja_node()
+    } else if !p.at_eof() && !p.at_kind(.Semi) {
+        p.recover_stmt("expected query after WITH")
+    }
+}
+
+priv fn Parser.parse_query_expr(mut p: Parser) {
+    if !p.enter_or_recover_stmt() { return }
+    p.parse_select_stmt()
+    while p.at_set_op() {
+        p.wrap_set_op()
+    }
+    p.leave()
+}
+
+priv fn Parser.wrap_set_op(mut p: Parser) {
+    let left = p.detach_last()
+    p.start(.SetOpStmt)
+    if left is .Some(ch) { p.kids.push(ch) }
+    p.bump()
+    if p.at_kw("ALL") || p.at_kw("DISTINCT") { p.bump() }
+    p.eat_between_jinja()
+    p.parse_select_stmt()
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_with_clause(mut p: Parser) {
+    p.start(.WithClause)
+    p.bump()
+    if p.at_kw("RECURSIVE") { p.bump() }
+    p.parse_cte()
+    while p.at_kind(.Comma) {
+        p.bump()
+        p.parse_cte()
+    }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_cte(mut p: Parser) {
+    p.start(.Cte)
+    if p.at_name() {
+        p.parse_ident_expr()
+    } else {
+        p.recover_one("expected CTE name")
+    }
+    if p.at_kind(.LParen) {
+        p.parse_name_list()
+    }
+    if p.at_kw("AS") { p.bump() } else { p.diag_here("expected AS in CTE") }
+    if p.at_kind(.LParen) {
+        p.bump()
+        p.parse_query_or_jinja()
+        if p.at_kind(.RParen) { p.bump() } else { p.diag_here("expected ')' after CTE query") }
+    } else {
+        p.recover_one("expected '(' after CTE AS")
+    }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_query_or_jinja(mut p: Parser) {
+    if !p.enter_or_recover_stmt() { return }
+    p.eat_between_jinja()
+    if p.at_kw("WITH") {
+        p.parse_with_clause()
+        p.parse_after_with()
+    } else if p.at_kw("SELECT") || p.at_kw("TABLE") || p.at_kind(.LParen) {
+        p.parse_query_expr()
+    } else if p.at_jinja() {
+        p.parse_jinja_node()
+    } else {
+        p.recover_stmt("expected query")
+    }
+    p.leave()
+}
+
+priv fn Parser.parse_select_stmt(mut p: Parser) {
+    if !p.enter_or_recover_stmt() { return }
+    if p.at_kind(.LParen) {
+        p.start(.SubqueryExpr)
+        p.bump()
+        p.parse_query_or_jinja()
+        if p.at_kind(.RParen) { p.bump() } else { p.diag_here("expected ')' after subquery") }
+        let _ = p.finish()
+        p.leave()
+        return
+    }
+    p.start(.SelectStmt)
+    if p.at_kw("TABLE") {
+        p.bump()
+        p.parse_table_ref()
+        let _ = p.finish()
+        p.leave()
+        return
+    }
+    if p.at_kw("SELECT") {
+        p.parse_select_clause()
+    } else if p.at_jinja() {
+        p.parse_jinja_node()
+    } else {
+        p.recover_stmt("expected SELECT")
+        let _ = p.finish()
+        p.leave()
+        return
+    }
+    p.parse_select_tail()
+    let _ = p.finish()
+    p.leave()
+}
+
+priv fn Parser.parse_select_clause(mut p: Parser) {
+    p.start(.SelectClause)
+    p.bump()
+    if p.at_kw("DISTINCT") {
+        p.bump()
+        if p.dialect is .Postgres && p.at_kw("ON") {
+            p.bump()
+            if p.at_kind(.LParen) {
+                p.parse_paren_expr_list()
+            }
+        }
+    } else if p.at_kw("ALL") {
+        p.bump()
+    }
+    p.parse_select_item()
+    while p.at_kind(.Comma) {
+        p.bump()
+        p.parse_select_item()
+    }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_select_item(mut p: Parser) {
+    p.start(.SelectItem)
+    p.eat_between_jinja()
+    if p.at_jinja() {
+        p.parse_jinja_node()
+        p.parse_optional_alias()
+    } else if p.at_star_item() {
+        p.parse_star_expr()
+        p.parse_optional_alias()
+    } else if p.at_eof() || p.at_kind(.Comma) || p.at_clause_kw() || p.at_kind(.Semi) || p.at_kind(.RParen) {
+        p.diag_here("expected select item")
+    } else {
+        p.parse_expr(0)
+        p.parse_optional_alias()
+    }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_select_tail(mut p: Parser) {
+    let guard: u64 = 0
+    while guard < 64 {
+        p.eat_between_jinja()
+        if p.at_kw("FROM") {
+            p.parse_from_clause()
+        } else if p.at_kw("WHERE") {
+            p.parse_where_clause()
+        } else if p.at_kw("GROUP") {
+            p.parse_group_by()
+        } else if p.at_kw("HAVING") {
+            p.parse_having()
+        } else if p.at_kw("WINDOW") {
+            p.parse_window_clause()
+        } else if p.at_kw("QUALIFY") {
+            p.parse_qualify()
+        } else if p.at_kw("ORDER") {
+            p.parse_order_by()
+        } else if p.at_kw("LIMIT") || p.at_kw("OFFSET") {
+            p.parse_limit()
+        } else if p.at_jinja() {
+            p.parse_jinja_node()
+        } else {
+            break
+        }
+        guard += 1
+    }
+}
+
+priv fn Parser.parse_from_clause(mut p: Parser) {
+    p.start(.FromClause)
+    p.bump()
+    p.parse_table_ref()
+    while p.at_kind(.Comma) {
+        p.bump()
+        p.parse_table_ref()
+    }
+    while p.at_join_start() {
+        p.parse_join()
+    }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_table_ref(mut p: Parser) {
+    if !p.enter_or_recover_one() { return }
+    p.start(.TableRef)
+    p.eat_between_jinja()
+    if p.at_kw("LATERAL") { p.bump() }
+    if p.at_kw("TABLE") { p.bump() }
+    if p.at_jinja() {
+        p.parse_jinja_node()
+    } else if p.at_kind(.LParen) {
+        p.bump()
+        if p.at_kw("SELECT") || p.at_kw("WITH") || p.at_kw("TABLE") || p.at_kind(.LParen) {
+            p.parse_query_or_jinja()
+        } else {
+            p.parse_table_ref()
+            while p.at_join_start() { p.parse_join() }
+        }
+        if p.at_kind(.RParen) { p.bump() } else { p.diag_here("expected ')' after table") }
+    } else if p.at_name() {
+        p.parse_path_or_call()
+    } else {
+        p.recover_one("expected table name")
+    }
+    p.parse_optional_alias()
+    let _ = p.finish()
+    p.leave()
+}
+
+priv fn Parser.parse_join(mut p: Parser) {
+    p.start(.JoinClause)
+    if p.at_kw("NATURAL") { p.bump() }
+    if p.at_kw("INNER") || p.at_kw("LEFT") || p.at_kw("RIGHT") || p.at_kw("FULL") || p.at_kw("CROSS") {
+        p.bump()
+        if p.at_kw("OUTER") { p.bump() }
+    }
+    if p.at_kw("JOIN") { p.bump() } else { p.diag_here("expected JOIN") }
+    p.parse_table_ref()
+    if p.at_kw("ON") {
+        p.bump()
+        p.parse_expr(0)
+    } else if p.at_kw("USING") {
+        p.bump()
+        if p.at_kind(.LParen) { p.parse_name_list() }
+    }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_where_clause(mut p: Parser) {
+    p.start(.WhereClause)
+    p.bump()
+    p.eat_between_jinja()
+    if p.at_jinja() { p.parse_jinja_node() }
+    if p.at_expr_start() { p.parse_expr(0) }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_group_by(mut p: Parser) {
+    p.start(.GroupByClause)
+    p.bump()
+    if p.at_kw("BY") { p.bump() } else { p.diag_here("expected BY after GROUP") }
+    p.parse_expr(0)
+    while p.at_kind(.Comma) {
+        p.bump()
+        p.parse_expr(0)
+    }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_having(mut p: Parser) {
+    p.start(.HavingClause)
+    p.bump()
+    p.parse_expr(0)
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_qualify(mut p: Parser) {
+    p.start(.QualifyClause)
+    p.bump()
+    p.parse_expr(0)
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_window_clause(mut p: Parser) {
+    p.start(.WindowClause)
+    p.bump()
+    p.parse_window_def()
+    while p.at_kind(.Comma) {
+        p.bump()
+        p.parse_window_def()
+    }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_window_def(mut p: Parser) {
+    if p.at_name() { p.parse_ident_expr() }
+    if p.at_kw("AS") { p.bump() }
+    p.parse_window_spec()
+}
+
+priv fn Parser.parse_window_spec(mut p: Parser) {
+    p.start(.WindowSpec)
+    if p.at_kind(.LParen) {
+        p.bump()
+        if p.at_kw("PARTITION") {
+            p.bump()
+            if p.at_kw("BY") { p.bump() }
+            p.parse_expr(0)
+            while p.at_kind(.Comma) {
+                p.bump()
+                p.parse_expr(0)
+            }
+        }
+        if p.at_kw("ORDER") {
+            p.parse_order_by()
+        }
+        if p.at_kw("ROWS") || p.at_kw("RANGE") || p.at_kw("GROUPS") {
+            p.bump()
+            p.parse_window_frame()
+        }
+        if p.at_kind(.RParen) { p.bump() } else { p.diag_here("expected ')' after window spec") }
+    } else if p.at_name() {
+        p.parse_ident_expr()
+    }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_window_frame(mut p: Parser) {
+    if p.at_kw("BETWEEN") {
+        p.bump()
+        p.parse_frame_bound()
+        if p.at_kw("AND") { p.bump() }
+        p.parse_frame_bound()
+    } else {
+        p.parse_frame_bound()
+    }
+}
+
+priv fn Parser.parse_frame_bound(mut p: Parser) {
+    if p.at_kw("UNBOUNDED") {
+        p.bump()
+        if p.at_kw("PRECEDING") || p.at_kw("FOLLOWING") { p.bump() }
+    } else if p.at_kw("CURRENT") {
+        p.bump()
+        if p.at_kw("ROW") { p.bump() }
+    } else if p.at_expr_start() {
+        p.parse_expr(70)
+        if p.at_kw("PRECEDING") || p.at_kw("FOLLOWING") { p.bump() }
+    }
+}
+
+priv fn Parser.parse_order_by(mut p: Parser) {
+    p.start(.OrderByClause)
+    p.bump()
+    if p.at_kw("BY") { p.bump() } else { p.diag_here("expected BY after ORDER") }
+    p.parse_order_item()
+    while p.at_kind(.Comma) {
+        p.bump()
+        p.parse_order_item()
+    }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_order_item(mut p: Parser) {
+    p.start(.OrderItem)
+    p.parse_expr(0)
+    if p.at_kw("ASC") || p.at_kw("DESC") { p.bump() }
+    if p.at_kw("NULLS") {
+        p.bump()
+        if p.at_kw("FIRST") || p.at_kw("LAST") { p.bump() }
+    }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_limit(mut p: Parser) {
+    p.start(.LimitClause)
+    if p.at_kw("LIMIT") {
+        p.bump()
+        p.parse_expr(0)
+        if p.at_kind(.Comma) {
+            p.bump()
+            p.parse_expr(0)
+        }
+    }
+    if p.at_kw("OFFSET") {
+        p.bump()
+        p.parse_expr(0)
+    }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_create(mut p: Parser) {
+    p.start(.CreateStmt)
+    p.bump()
+    if p.at_kw("OR") {
+        p.bump()
+        if p.at_kw("REPLACE") { p.bump() }
+    }
+    if p.at_kw("TEMP") || p.at_kw("TEMPORARY") { p.bump() }
+    if p.at_kw("TABLE") {
+        p.bump()
+        if p.at_kw("IF") {
+            p.bump()
+            if p.at_kw("NOT") { p.bump() }
+            if p.at_kw("EXISTS") { p.bump() }
+        }
+        if p.at_name() { p.parse_qualified_name() }
+        if p.at_kind(.LParen) {
+            p.parse_column_list()
+        }
+        if p.at_kw("WITHOUT") {
+            p.bump()
+            if p.at_kw("ROWID") { p.bump() }
+        }
+        if p.at_kw("STRICT") { p.bump() }
+        if p.at_kw("AS") {
+            p.bump()
+            p.parse_query_or_jinja()
+        }
+    } else if p.at_kw("VIEW") {
+        p.bump()
+        if p.at_kw("IF") {
+            p.bump()
+            if p.at_kw("NOT") { p.bump() }
+            if p.at_kw("EXISTS") { p.bump() }
+        }
+        if p.at_name() { p.parse_qualified_name() }
+        if p.at_kind(.LParen) { p.parse_name_list() }
+        if p.at_kw("AS") {
+            p.bump()
+            p.parse_query_or_jinja()
+        }
+    } else {
+        if p.at_name() { p.bump() }
+        if p.at_name() {
+            p.parse_ident_expr()
+            while p.at_kind(.Dot) {
+                p.bump()
+                if p.at_name() { p.bump() } else { break }
+            }
+        }
+        p.consume_until_stmt_end()
+    }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_column_list(mut p: Parser) {
+    p.start(.ArgList)
+    p.bump()
+    if !p.at_kind(.RParen) {
+        p.parse_column_def()
+        while p.at_kind(.Comma) {
+            p.bump()
+            p.parse_column_def()
+        }
+    }
+    if p.at_kind(.RParen) { p.bump() } else { p.diag_here("expected ')' after column list") }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_column_def(mut p: Parser) {
+    if p.at_kw("PRIMARY") || p.at_kw("UNIQUE") || p.at_kw("CHECK") || p.at_kw("FOREIGN") || p.at_kw("CONSTRAINT") {
+        p.consume_until_comma_or_rparen()
+        return
+    }
+    if p.at_name() { p.parse_ident_expr() }
+    if p.at_type_start() { p.parse_type_name() }
+    p.consume_until_comma_or_rparen()
+}
+
+priv fn Parser.parse_insert(mut p: Parser) {
+    p.start(.InsertStmt)
+    p.bump()
+    if p.at_kw("INTO") { p.bump() }
+    if p.at_name() || p.at_jinja() {
+        p.parse_table_ref()
+    }
+    if p.at_kind(.LParen) && !p.at_kw_ahead_select() {
+        p.parse_name_list()
+    }
+    if p.at_kw("VALUES") {
+        p.bump()
+        p.parse_paren_expr_list()
+        while p.at_kind(.Comma) {
+            p.bump()
+            p.parse_paren_expr_list()
+        }
+    } else if p.at_kw("SELECT") || p.at_kw("WITH") || p.at_kind(.LParen) {
+        p.parse_query_or_jinja()
+    } else if p.at_kw("DEFAULT") {
+        p.bump()
+        if p.at_kw("VALUES") { p.bump() }
+    }
+    if p.at_kw("ON") {
+        p.parse_on_conflict()
+    }
+    if p.at_kw("RETURNING") {
+        p.parse_returning()
+    }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_on_conflict(mut p: Parser) {
+    p.start(.OnConflictClause)
+    p.bump()
+    if p.at_kw("CONFLICT") { p.bump() }
+    if p.at_kind(.LParen) { p.parse_name_list() }
+    if p.at_kw("DO") {
+        p.bump()
+        if p.at_kw("NOTHING") {
+            p.bump()
+        } else if p.at_kw("UPDATE") {
+            p.bump()
+            if p.at_kw("SET") { p.bump() }
+            p.parse_assign_list()
+            if p.at_kw("WHERE") {
+                p.bump()
+                p.parse_expr(0)
+            }
+        }
+    }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_update(mut p: Parser) {
+    p.start(.UpdateStmt)
+    p.bump()
+    if p.at_name() || p.at_jinja() { p.parse_table_ref() }
+    if p.at_kw("SET") { p.bump() } else { p.diag_here("expected SET") }
+    p.parse_assign_list()
+    if p.at_kw("FROM") { p.parse_from_clause() }
+    if p.at_kw("WHERE") { p.parse_where_clause() }
+    if p.at_kw("RETURNING") { p.parse_returning() }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_delete(mut p: Parser) {
+    p.start(.DeleteStmt)
+    p.bump()
+    if p.at_kw("FROM") { p.bump() }
+    if p.at_name() || p.at_jinja() { p.parse_table_ref() }
+    if p.at_kw("WHERE") { p.parse_where_clause() }
+    if p.at_kw("RETURNING") { p.parse_returning() }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_returning(mut p: Parser) {
+    p.start(.ReturningClause)
+    p.bump()
+    p.parse_select_item()
+    while p.at_kind(.Comma) {
+        p.bump()
+        p.parse_select_item()
+    }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_assign_list(mut p: Parser) {
+    p.parse_assign()
+    while p.at_kind(.Comma) {
+        p.bump()
+        p.parse_assign()
+    }
+}
+
+priv fn Parser.parse_assign(mut p: Parser) {
+    if p.at_name() { p.parse_path_or_call() }
+    if p.at_kind(.Eq) { p.bump() }
+    p.parse_expr(0)
+}
+
+priv fn Parser.parse_expr(mut p: Parser, min_bp: u64) {
+    if p.depth >= MAX_PARSE_DEPTH {
+        p.recover_one("expression nesting too deep")
+        return
+    }
+    p.depth += 1
+    p.parse_prefix()
+    let guard: u64 = 0
+    while guard < 256 {
+        if p.at_postfix() {
+            let bp = p.postfix_bp()
+            if bp < min_bp { break }
+            p.parse_postfix()
+        } else if p.at_infix() {
+            let bp = p.infix_bp()
+            if bp < min_bp { break }
+            p.parse_infix(bp)
+        } else {
+            break
+        }
+        guard += 1
+    }
+    p.depth -= 1
+}
+
+priv fn Parser.parse_prefix(mut p: Parser) {
+    p.eat_trivia()
+    if p.at_jinja() {
+        p.parse_jinja_node()
+        return
+    }
+    if p.at_error_tok() {
+        p.recover_one("lexer error token")
+        return
+    }
+    if p.at_kw("NOT") || p.at_kind(.Plus) || p.at_kind(.Minus) || p.at_kind(.Tilde) || p.at_kind(.Bang) {
+        p.start(.UnaryExpr)
+        let not_bp: u64 = if p.at_kw("NOT") { 30 } else { 80 }
+        p.bump()
+        p.parse_expr(not_bp)
+        let _ = p.finish()
+        return
+    }
+    if p.at_kw("EXISTS") {
+        p.start(.UnaryExpr)
+        p.bump()
+        p.parse_expr(90)
+        let _ = p.finish()
+        return
+    }
+    if p.at_kw("CASE") {
+        p.parse_case()
+        return
+    }
+    if p.at_kw("CAST") || p.at_kw("SAFE_CAST") || p.at_kw("TRY_CAST") {
+        p.parse_cast_call()
+        return
+    }
+    if p.at_kw("INTERVAL") {
+        p.start(.LiteralExpr)
+        p.bump()
+        if p.at_kind(.StringLiteral) { p.bump() }
+        if p.at_interval_unit() { p.bump() }
+        let _ = p.finish()
+        return
+    }
+    if p.at_kw("ARRAY") && p.kind_ahead() is .Some(.LBracket) {
+        p.start(.CallExpr)
+        p.bump()
+        p.parse_bracket_list()
+        let _ = p.finish()
+        return
+    }
+    if p.at_kw("TRUE") || p.at_kw("FALSE") || p.at_kw("NULL") {
+        p.start(.LiteralExpr)
+        p.bump()
+        let _ = p.finish()
+        return
+    }
+    if p.at_kind(.LParen) {
+        p.parse_paren_or_subquery()
+        return
+    }
+    if p.at_kind(.NumberLiteral) || p.at_kind(.StringLiteral) {
+        p.start(.LiteralExpr)
+        p.bump()
+        let _ = p.finish()
+        return
+    }
+    if p.at_kind(.Param) {
+        p.start(.ParamExpr)
+        p.bump()
+        let _ = p.finish()
+        return
+    }
+    if p.at_star_item() {
+        p.parse_star_expr()
+        return
+    }
+    if p.at_name() {
+        p.parse_path_or_call()
+        return
+    }
+    if p.at_kind(.Colon) && p.dialect is .Snowflake {
+        p.parse_colon_path_start()
+        return
+    }
+    p.recover_one("expected expression")
+}
+
+priv fn Parser.parse_paren_or_subquery(mut p: Parser) {
+    if !p.enter_or_recover_one() { return }
+    if p.kw_after_lparen_is_query() {
+        p.start(.SubqueryExpr)
+        p.bump()
+        p.parse_query_or_jinja()
+        if p.at_kind(.RParen) { p.bump() } else { p.diag_here("expected ')' after subquery") }
+        let _ = p.finish()
+        p.leave()
+        return
+    }
+    p.start(.ParenExpr)
+    p.bump()
+    if !p.at_kind(.RParen) {
+        p.parse_expr(0)
+        while p.at_kind(.Comma) {
+            p.bump()
+            p.parse_expr(0)
+        }
+    }
+    if p.at_kind(.RParen) { p.bump() } else { p.diag_here("expected ')'") }
+    let _ = p.finish()
+    p.leave()
+}
+
+priv fn Parser.parse_case(mut p: Parser) {
+    p.start(.CaseExpr)
+    p.bump()
+    if !p.at_kw("WHEN") && p.at_expr_start() {
+        p.parse_expr(0)
+    }
+    while p.at_kw("WHEN") {
+        p.start(.WhenBranch)
+        p.bump()
+        p.parse_expr(0)
+        if p.at_kw("THEN") { p.bump() } else { p.diag_here("expected THEN") }
+        p.parse_expr(0)
+        let _ = p.finish()
+    }
+    if p.at_kw("ELSE") {
+        p.bump()
+        p.parse_expr(0)
+    }
+    if p.at_kw("END") { p.bump() } else { p.diag_here("expected END") }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_cast_call(mut p: Parser) {
+    p.start(.CastExpr)
+    p.bump()
+    if p.at_kind(.LParen) {
+        p.bump()
+        p.parse_expr(0)
+        if p.at_kw("AS") { p.bump() }
+        p.parse_type_name()
+        if p.at_kind(.RParen) { p.bump() } else { p.diag_here("expected ')' after CAST") }
+    }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_qualified_name(mut p: Parser) {
+    p.start(.PathExpr)
+    p.parse_name_token()
+    while p.at_kind(.Dot) {
+        p.bump()
+        if p.at_name() { p.bump() } else { break }
+    }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_path_or_call(mut p: Parser) {
+    p.parse_qualified_name()
+    if p.at_kind(.LParen) {
+        let left = p.detach_last()
+        p.start(.CallExpr)
+        if left is .Some(ch) { p.kids.push(ch) }
+        p.parse_arg_list()
+        let _ = p.finish()
+    }
+}
+
+priv fn Parser.parse_colon_path_start(mut p: Parser) {
+    p.start(.PathExpr)
+    p.bump()
+    if p.at_name() || p.at_kind(.StringLiteral) { p.bump() }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_arg_list(mut p: Parser) {
+    p.start(.ArgList)
+    p.bump()
+    if p.at_kw("DISTINCT") || p.at_kw("ALL") { p.bump() }
+    if !p.at_kind(.RParen) {
+        p.parse_call_arg()
+        while p.at_kind(.Comma) {
+            p.bump()
+            p.parse_call_arg()
+        }
+    }
+    if p.at_kw("ORDER") { p.parse_order_by() }
+    if p.at_kind(.RParen) { p.bump() } else { p.diag_here("expected ')' after arguments") }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_call_arg(mut p: Parser) {
+    if p.at_star_item() {
+        p.parse_star_expr()
+        return
+    }
+    if p.at_name() && p.kind_ahead2_fat_arrow() {
+        p.parse_ident_expr()
+        p.bump()
+        p.parse_expr(0)
+        return
+    }
+    p.parse_expr(0)
+}
+
+priv fn Parser.parse_postfix(mut p: Parser) {
+    if p.at_kind(.ColonColon) {
+        let left = p.detach_last()
+        p.start(.CastExpr)
+        if left is .Some(ch) { p.kids.push(ch) }
+        p.bump()
+        p.parse_type_name()
+        let _ = p.finish()
+        return
+    }
+    if p.at_kind(.LBracket) {
+        let left = p.detach_last()
+        p.start(.IndexExpr)
+        if left is .Some(ch) { p.kids.push(ch) }
+        p.bump()
+        if !p.at_kind(.RBracket) { p.parse_expr(0) }
+        if p.at_kind(.Colon) {
+            p.bump()
+            if p.at_expr_start() { p.parse_expr(0) }
+        }
+        if p.at_kind(.RBracket) { p.bump() } else { p.diag_here("expected ']'") }
+        let _ = p.finish()
+        return
+    }
+    if p.at_kind(.Colon) && p.dialect is .Snowflake {
+        let left = p.detach_last()
+        p.start(.PathExpr)
+        if left is .Some(ch) { p.kids.push(ch) }
+        p.bump()
+        if p.at_name() || p.at_kind(.StringLiteral) || p.at_kind(.QuotedIdent) {
+            p.bump()
+        }
+        while p.at_kind(.Dot) {
+            p.bump()
+            if p.at_name() || p.at_kind(.QuotedIdent) { p.bump() } else { break }
+        }
+        let _ = p.finish()
+        return
+    }
+    if p.at_kind(.Dot) {
+        let left = p.detach_last()
+        p.start(.PathExpr)
+        if left is .Some(ch) { p.kids.push(ch) }
+        p.bump()
+        if p.at_name() || p.at_kind(.Star) { p.bump() }
+        let _ = p.finish()
+        if p.at_kind(.LParen) {
+            let call_left = p.detach_last()
+            p.start(.CallExpr)
+            if call_left is .Some(ch) { p.kids.push(ch) }
+            p.parse_arg_list()
+            let _ = p.finish()
+        }
+        return
+    }
+    if p.at_json_op() {
+        let left = p.detach_last()
+        p.start(.BinaryExpr)
+        if left is .Some(ch) { p.kids.push(ch) }
+        p.bump()
+        p.parse_expr(90)
+        let _ = p.finish()
+        return
+    }
+    if p.at_kind(.LParen) {
+        let left = p.detach_last()
+        p.start(.CallExpr)
+        if left is .Some(ch) { p.kids.push(ch) }
+        p.parse_arg_list()
+        let _ = p.finish()
+        return
+    }
+    if p.at_kw("FILTER") {
+        p.bump()
+        if p.at_kind(.LParen) {
+            p.bump()
+            if p.at_kw("WHERE") { p.bump() }
+            p.parse_expr(0)
+            if p.at_kind(.RParen) { p.bump() }
+        }
+        return
+    }
+    if p.at_kw("OVER") {
+        p.bump()
+        p.parse_window_spec()
+        return
+    }
+}
+
+priv fn Parser.parse_infix(mut p: Parser, bp: u64) {
+    if p.at_kw("BETWEEN") {
+        let left = p.detach_last()
+        p.start(.BinaryExpr)
+        if left is .Some(ch) { p.kids.push(ch) }
+        p.bump()
+        p.parse_expr(bp + 1)
+        if p.at_kw("AND") { p.bump() }
+        p.parse_expr(bp + 1)
+        let _ = p.finish()
+        return
+    }
+    if p.at_kw("IN") {
+        let left = p.detach_last()
+        p.start(.BinaryExpr)
+        if left is .Some(ch) { p.kids.push(ch) }
+        p.bump()
+        if p.at_kind(.LParen) {
+            p.parse_in_list()
+        } else {
+            p.parse_expr(bp + 1)
+        }
+        let _ = p.finish()
+        return
+    }
+    if p.at_kw("IS") {
+        let left = p.detach_last()
+        p.start(.BinaryExpr)
+        if left is .Some(ch) { p.kids.push(ch) }
+        p.bump()
+        if p.at_kw("NOT") { p.bump() }
+        if p.at_kw("NULL") || p.at_kw("TRUE") || p.at_kw("FALSE") || p.at_kw("UNKNOWN") {
+            p.bump()
+        } else {
+            p.parse_expr(bp + 1)
+        }
+        let _ = p.finish()
+        return
+    }
+    if p.at_kw("LIKE") || p.at_kw("ILIKE") || p.at_kw("GLOB") || p.at_kw("SIMILAR") {
+        let left = p.detach_last()
+        p.start(.BinaryExpr)
+        if left is .Some(ch) { p.kids.push(ch) }
+        p.bump()
+        if p.at_kw("TO") { p.bump() }
+        p.parse_expr(bp + 1)
+        if p.at_kw("ESCAPE") {
+            p.bump()
+            p.parse_expr(bp + 1)
+        }
+        let _ = p.finish()
+        return
+    }
+    if p.at_kw("NOT") {
+        let left = p.detach_last()
+        p.start(.BinaryExpr)
+        if left is .Some(ch) { p.kids.push(ch) }
+        p.bump()
+        if p.at_kw("BETWEEN") || p.at_kw("IN") || p.at_kw("LIKE") || p.at_kw("ILIKE") || p.at_kw("GLOB") {
+            p.parse_infix_tail_after_not(bp)
+        }
+        let _ = p.finish()
+        return
+    }
+    let left = p.detach_last()
+    p.start(.BinaryExpr)
+    if left is .Some(ch) { p.kids.push(ch) }
+    p.bump()
+    p.parse_expr(bp + 1)
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_infix_tail_after_not(mut p: Parser, bp: u64) {
+    if p.at_kw("BETWEEN") {
+        p.bump()
+        p.parse_expr(bp + 1)
+        if p.at_kw("AND") { p.bump() }
+        p.parse_expr(bp + 1)
+    } else if p.at_kw("IN") {
+        p.bump()
+        if p.at_kind(.LParen) { p.parse_in_list() } else { p.parse_expr(bp + 1) }
+    } else if p.at_kw("LIKE") || p.at_kw("ILIKE") || p.at_kw("GLOB") {
+        p.bump()
+        p.parse_expr(bp + 1)
+    }
+}
+
+priv fn Parser.parse_in_list(mut p: Parser) {
+    p.start(.ArgList)
+    p.bump()
+    if p.at_kw("SELECT") || p.at_kw("WITH") {
+        p.parse_query_or_jinja()
+    } else if !p.at_kind(.RParen) {
+        p.parse_expr(0)
+        while p.at_kind(.Comma) {
+            p.bump()
+            p.parse_expr(0)
+        }
+    }
+    if p.at_kind(.RParen) { p.bump() }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_type_field(mut p: Parser) {
+    if p.at_name() && p.kind_ahead() is .Some(.Word) {
+        p.parse_ident_expr()
+    }
+    p.parse_type_name()
+}
+
+priv fn Parser.parse_type_name(mut p: Parser) {
+    if !p.enter_or_recover_one() { return }
+    p.start(.TypeName)
+    if p.at_kw("STRUCT") || p.at_kw("ARRAY") {
+        p.bump()
+        if p.at_kind(.Lt) {
+            p.bump()
+            p.parse_type_field()
+            while p.at_kind(.Comma) {
+                p.bump()
+                p.parse_type_field()
+            }
+            if p.at_kind(.Gt) { p.bump() }
+        }
+    } else if p.at_name() {
+        p.parse_name_token()
+        while p.at_kind(.Dot) {
+            p.bump()
+            if p.at_name() { p.bump() } else { break }
+        }
+        if p.at_kind(.LParen) {
+            p.bump()
+            if !p.at_kind(.RParen) {
+                p.parse_expr(0)
+                while p.at_kind(.Comma) {
+                    p.bump()
+                    p.parse_expr(0)
+                }
+            }
+            if p.at_kind(.RParen) { p.bump() }
+        }
+        if p.at_kind(.LBracket) {
+            p.bump()
+            if p.at_kind(.RBracket) { p.bump() }
+        }
+    } else {
+        p.recover_one("expected type name")
+    }
+    let _ = p.finish()
+    p.leave()
+}
+
+priv fn Parser.parse_star_expr(mut p: Parser) {
+    p.start(.StarExpr)
+    if p.at_name() {
+        p.parse_path_or_call()
+        if p.at_kind(.Dot) {
+            p.bump()
+            if p.at_kind(.Star) { p.bump() }
+        }
+    } else if p.at_kind(.Star) {
+        p.bump()
+    }
+    if (p.at_kw("EXCEPT") || p.at_kw("EXCLUDE")) && p.kind_ahead() is .Some(.LParen) {
+        p.bump()
+        p.parse_name_list()
+    }
+    if (p.at_kw("REPLACE") || p.at_kw("RENAME")) && p.kind_ahead() is .Some(.LParen) {
+        p.bump()
+        if p.at_kind(.LParen) {
+            p.start(.ArgList)
+            p.bump()
+            if !p.at_kind(.RParen) {
+                p.parse_expr(0)
+                if p.at_kw("AS") { p.bump() }
+                if p.at_name() { p.parse_ident_expr() }
+                while p.at_kind(.Comma) {
+                    p.bump()
+                    p.parse_expr(0)
+                    if p.at_kw("AS") { p.bump() }
+                    if p.at_name() { p.parse_ident_expr() }
+                }
+            }
+            if p.at_kind(.RParen) { p.bump() }
+            let _ = p.finish()
+        }
+    }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_optional_alias(mut p: Parser) {
+    if p.at_kw("AS") {
+        p.start(.Alias)
+        p.bump()
+        if p.at_name() { p.parse_ident_expr() }
+        let _ = p.finish()
+        return
+    }
+    if p.at_name() && !p.at_reserved_alias_stop() {
+        p.start(.Alias)
+        p.parse_ident_expr()
+        let _ = p.finish()
+    }
+}
+
+priv fn Parser.parse_ident_expr(mut p: Parser) {
+    p.start(.IdentExpr)
+    p.parse_name_token()
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_name_token(mut p: Parser) {
+    if p.at_name() { p.bump() }
+}
+
+priv fn Parser.parse_jinja_node(mut p: Parser) {
+    p.start(.JinjaNode)
+    if p.at_jinja() || p.at_kind(.UnterminatedJinja) { p.bump() }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_name_list(mut p: Parser) {
+    p.start(.ArgList)
+    if p.at_kind(.LParen) { p.bump() }
+    if !p.at_kind(.RParen) && !p.at_eof() {
+        if p.at_name() { p.parse_ident_expr() }
+        while p.at_kind(.Comma) {
+            p.bump()
+            if p.at_name() { p.parse_ident_expr() }
+        }
+    }
+    if p.at_kind(.RParen) { p.bump() }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_paren_expr_list(mut p: Parser) {
+    p.start(.ArgList)
+    if p.at_kind(.LParen) { p.bump() }
+    if !p.at_kind(.RParen) && !p.at_eof() {
+        p.parse_expr(0)
+        while p.at_kind(.Comma) {
+            p.bump()
+            p.parse_expr(0)
+        }
+    }
+    if p.at_kind(.RParen) { p.bump() }
+    let _ = p.finish()
+}
+
+priv fn Parser.parse_bracket_list(mut p: Parser) {
+    p.start(.ArgList)
+    if p.at_kind(.LBracket) { p.bump() }
+    if !p.at_kind(.RBracket) && !p.at_eof() {
+        p.parse_expr(0)
+        while p.at_kind(.Comma) {
+            p.bump()
+            p.parse_expr(0)
+        }
+    }
+    if p.at_kind(.RBracket) { p.bump() }
+    let _ = p.finish()
+}
+
+priv fn Parser.eat_between_jinja(mut p: Parser) {
+    let guard: u64 = 0
+    while p.at_jinja_between() && guard < 32 {
+        p.parse_jinja_node()
+        guard += 1
+    }
+}
+
+priv fn Parser.consume_until_stmt_end(mut p: Parser) {
+    let depth: u64 = 0
+    let guard: u64 = 0
+    while !p.at_eof() && guard < p.tokens.len() + 1 {
+        if p.at_kind(.LParen) { depth += 1 }
+        if p.at_kind(.RParen) {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        if depth == 0 && p.at_kind(.Semi) { break }
+        p.bump()
+        guard += 1
+    }
+}
+
+priv fn Parser.consume_until_comma_or_rparen(mut p: Parser) {
+    let depth: u64 = 0
+    let guard: u64 = 0
+    while !p.at_eof() && guard < p.tokens.len() + 1 {
+        if p.at_kind(.LParen) || p.at_kind(.LBracket) || p.at_kind(.Lt) { depth += 1 }
+        if p.at_kind(.RParen) || p.at_kind(.RBracket) || p.at_kind(.Gt) {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        if depth == 0 && p.at_kind(.Comma) { break }
+        if depth == 0 && p.at_kind(.Semi) { break }
+        p.bump()
+        guard += 1
+    }
+}
+
+priv fn Parser.recover_stmt(mut p: Parser, message: str) {
+    p.diag_here(message)
+    p.start(.ErrorNode)
+    let guard: u64 = 0
+    if !p.at_eof() && !p.at_kind(.Semi) && !p.at_kind(.RParen) {
+        p.bump()
+    }
+    while !p.at_eof() && guard < p.tokens.len() + 1 {
+        if p.at_kind(.Semi) || p.at_kind(.RParen) || p.at_stmt_kw() || p.at_clause_kw() { break }
+        p.bump()
+        guard += 1
+    }
+    let _ = p.finish()
+}
+
+priv fn Parser.recover_one(mut p: Parser, message: str) {
+    p.diag_here(message)
+    p.start(.ErrorNode)
+    if !p.at_eof() { p.bump() }
+    let _ = p.finish()
+}
+
+priv fn Parser.enter_or_recover_stmt(mut p: Parser) -> bool {
+    if p.depth >= MAX_PARSE_DEPTH {
+        p.recover_stmt("nesting too deep")
+        return false
+    }
+    p.depth += 1
+    true
+}
+
+priv fn Parser.enter_or_recover_one(mut p: Parser) -> bool {
+    if p.depth >= MAX_PARSE_DEPTH {
+        p.recover_one("nesting too deep")
+        return false
+    }
+    p.depth += 1
+    true
+}
+
+priv fn Parser.leave(mut p: Parser) {
+    if p.depth > 0 { p.depth -= 1 }
+}
+
+priv fn Parser.diag_here(mut p: Parser, message: str) {
+    let span = p.here_span()
+    p.diagnostics.push(ParseDiagnostic { span, message: message.clone() })
+}
+
+priv fn Parser.start(mut p: Parser, kind: NodeKind) {
+    p.kids_stack.push(std.mem.take(mut p.kids))
+    p.kind_stack.push(kind)
+    p.start_stack.push(p.here_byte())
+}
+
+priv fn Parser.finish(mut p: Parser) -> u32 {
+    let kind = p.kind_stack.pop() ?? .ErrorNode
+    let start = p.start_stack.pop() ?? 0
+    let node_kids = std.mem.take(mut p.kids)
+    p.kids = p.kids_stack.pop() ?? []
+    let child_start = p.children.len().to_u32()
+    let child_len = node_kids.len().to_u32()
+    for ch in node_kids {
+        p.children.push(ch)
+    }
+    let end = p.here_byte()
+    let len = if end >= start { end - start } else { 0 }
+    let idx = p.nodes.len().to_u32()
+    p.nodes.push(CstNode {
+        kind,
+        span: Span { start, len },
+        child_start,
+        child_len,
+    })
+    p.kids.push(.Node(idx))
+    idx
+}
+
+priv fn Parser.detach_last(mut p: Parser) -> Option<ChildRef> {
+    if p.kids.is_empty() { return .None }
+    .Some(p.kids.pop() ?? .Token(0))
+}
+
+priv fn Parser.eat_trivia(mut p: Parser) {
+    let guard: u64 = 0
+    while p.pos < p.tokens.len() && guard < p.tokens.len() + 1 {
+        if p.tokens.get_cloned(p.pos) is .Some(t) {
+            if t.kind.is_trivia() {
+                p.kids.push(.Token(p.pos.to_u32()))
+                p.pos += 1
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+        guard += 1
+    }
+}
+
+priv fn Parser.bump(mut p: Parser) {
+    p.eat_trivia()
+    p.bump_raw()
+}
+
+priv fn Parser.bump_raw(mut p: Parser) {
+    if p.pos < p.tokens.len() {
+        p.kids.push(.Token(p.pos.to_u32()))
+        p.pos += 1
+    }
+}
+
+priv fn Parser.at_eof(p: Parser) -> bool {
+    p.peek_index() >= p.tokens.len()
+}
+
+priv fn Parser.peek_index(p: Parser) -> u64 {
+    let i = p.pos
+    while i < p.tokens.len() {
+        if p.tokens.get_cloned(i) is .Some(t) {
+            if t.kind.is_trivia() {
+                i += 1
+            } else {
+                return i
+            }
+        } else {
+            return i
+        }
+    }
+    i
+}
+
+priv fn Parser.peek(p: Parser) -> Option<Token> {
+    p.tokens.get_cloned(p.peek_index())
+}
+
+priv fn Parser.kind_ahead(p: Parser) -> Option<TokenKind> {
+    let i = p.peek_index()
+    let j = i + 1
+    let k = j
+    while k < p.tokens.len() {
+        if p.tokens.get_cloned(k) is .Some(t) {
+            if t.kind.is_trivia() {
+                k += 1
+            } else {
+                return .Some(t.kind)
+            }
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn Parser.at_kind(p: Parser, kind: TokenKind) -> bool {
+    if p.peek() is .Some(t) { t.kind == kind } else { false }
+}
+
+priv fn Parser.at_kw(p: Parser, kw: str) -> bool {
+    if p.peek() is .Some(t) {
+        t.kind is .Word && std.text.eq_ignore_ascii_case(token_text(p.src, t), kw)
+    } else {
+        false
+    }
+}
+
+priv fn Parser.at_name(p: Parser) -> bool {
+    if p.peek() is .Some(t) {
+        t.kind is .Word || t.kind is .QuotedIdent
+    } else {
+        false
+    }
+}
+
+priv fn Parser.at_jinja(p: Parser) -> bool {
+    if p.peek() is .Some(t) {
+        t.kind is .JinjaExpr || t.kind is .JinjaStmt || t.kind is .JinjaComment
+    } else {
+        false
+    }
+}
+
+priv fn Parser.at_jinja_between(p: Parser) -> bool {
+    if p.peek() is .Some(t) {
+        t.kind is .JinjaStmt || t.kind is .JinjaComment
+    } else {
+        false
+    }
+}
+
+priv fn Parser.at_error_tok(p: Parser) -> bool {
+    if p.peek() is .Some(t) { t.kind.is_error() } else { false }
+}
+
+priv fn Parser.at_set_op(p: Parser) -> bool {
+    p.at_kw("UNION") || p.at_kw("INTERSECT") || p.at_kw("EXCEPT")
+}
+
+priv fn Parser.at_join_start(p: Parser) -> bool {
+    p.at_kw("JOIN") || p.at_kw("INNER") || p.at_kw("LEFT") || p.at_kw("RIGHT") || p.at_kw("FULL") || p.at_kw("CROSS") || p.at_kw("NATURAL")
+}
+
+priv fn Parser.at_clause_kw(p: Parser) -> bool {
+    p.at_kw("FROM") || p.at_kw("WHERE") || p.at_kw("GROUP") || p.at_kw("HAVING") || p.at_kw("WINDOW") || p.at_kw("QUALIFY") || p.at_kw("ORDER") || p.at_kw("LIMIT") || p.at_kw("OFFSET") || p.at_kw("RETURNING") || p.at_set_op()
+}
+
+priv fn Parser.at_stmt_kw(p: Parser) -> bool {
+    p.at_kw("SELECT") || p.at_kw("WITH") || p.at_kw("INSERT") || p.at_kw("UPDATE") || p.at_kw("DELETE") || p.at_kw("CREATE")
+}
+
+priv fn Parser.at_star_item(p: Parser) -> bool {
+    if p.at_kind(.Star) { return true }
+    if p.at_name() {
+        let i = p.peek_index()
+        let j = next_nontrivia(p.tokens, i + 1)
+        if p.tokens.get_cloned(j) is .Some(t) {
+            if t.kind is .Dot {
+                let k = next_nontrivia(p.tokens, j + 1)
+                if p.tokens.get_cloned(k) is .Some(u) {
+                    return u.kind is .Star
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn Parser.at_expr_start(p: Parser) -> bool {
+    if p.at_eof() { return false }
+    if p.at_clause_kw() || p.at_kind(.Semi) || p.at_kind(.RParen) || p.at_kind(.Comma) || p.at_kind(.RBracket) { return false }
+    true
+}
+
+priv fn Parser.at_type_start(p: Parser) -> bool {
+    p.at_name() || p.at_kw("STRUCT") || p.at_kw("ARRAY")
+}
+
+priv fn Parser.at_reserved_alias_stop(p: Parser) -> bool {
+    p.at_clause_kw() || p.at_set_op() || p.at_join_start() || p.at_stmt_kw() || p.at_kw("ASC") || p.at_kw("DESC") || p.at_kw("ON") || p.at_kw("USING") || p.at_kw("VALUES") || p.at_kw("SET") || p.at_kw("DEFAULT") || p.at_kw("AS") || p.at_kw("INTO") || p.at_kw("WHERE") || p.at_kw("WHEN") || p.at_kw("THEN") || p.at_kw("ELSE") || p.at_kw("END") || p.at_kw("AND") || p.at_kw("OR") || p.at_kw("NOT") || p.at_kw("IN") || p.at_kw("IS") || p.at_kw("LIKE") || p.at_kw("BETWEEN") || p.at_kw("RETURNING") || p.at_kw("CONFLICT") || p.at_kw("DO") || p.at_kw("FILTER") || p.at_kw("OVER") || p.at_kw("PARTITION") || p.at_kw("ROWS") || p.at_kw("RANGE") || p.at_kw("GROUPS") || p.at_kw("NULLS") || p.at_kw("LATERAL") || p.at_kw("TABLE") || p.at_kw("SELECT")
+}
+
+priv fn Parser.at_interval_unit(p: Parser) -> bool {
+    p.at_kw("YEAR") || p.at_kw("MONTH") || p.at_kw("DAY") || p.at_kw("HOUR") || p.at_kw("MINUTE") || p.at_kw("SECOND") || p.at_kw("YEARS") || p.at_kw("MONTHS") || p.at_kw("DAYS") || p.at_kw("HOURS") || p.at_kw("MINUTES") || p.at_kw("SECONDS")
+}
+
+priv fn Parser.at_json_op(p: Parser) -> bool {
+    p.at_kind(.Arrow) || p.at_kind(.Arrow2) || p.at_kind(.HashArrow) || p.at_kind(.HashArrow2)
+}
+
+priv fn Parser.at_postfix(p: Parser) -> bool {
+    p.at_kind(.ColonColon) || p.at_kind(.LBracket) || p.at_kind(.Dot) || p.at_json_op() || p.at_kind(.LParen) || p.at_kw("FILTER") || p.at_kw("OVER") || (p.at_kind(.Colon) && p.dialect is .Snowflake)
+}
+
+priv fn Parser.postfix_bp(p: Parser) -> u64 {
+    if p.at_postfix() { 90 } else { 0 }
+}
+
+priv fn Parser.at_infix(p: Parser) -> bool {
+    if p.peek() is .Some(t) {
+        match t.kind {
+            .Eq => true,
+            .NotEq => true,
+            .LtGt => true,
+            .Lt => true,
+            .LtEq => true,
+            .Gt => true,
+            .GtEq => true,
+            .Plus => true,
+            .Minus => true,
+            .Star => true,
+            .Slash => true,
+            .Percent => true,
+            .Caret => true,
+            .Concat => true,
+            .Tilde => true,
+            .NotTilde => true,
+            .TildeStar => true,
+            .NotTildeStar => true,
+            .AtGt => true,
+            .LtAt => true,
+            .Question => p.dialect is .Sqlite,
+            .QuestionAmp => true,
+            .QuestionPipe => true,
+            .Amp => true,
+            .Pipe => true,
+            .LtLt => true,
+            .GtGt => true,
+            .Hash => true,
+            .FatArrow => true,
+            .ColonEq => true,
+            .Word => p.word_is_infix(t),
+            .Whitespace => false,
+            .Newline => false,
+            .LineComment => false,
+            .BlockComment => false,
+            .JinjaExpr => false,
+            .JinjaStmt => false,
+            .JinjaComment => false,
+            .QuotedIdent => false,
+            .StringLiteral => false,
+            .NumberLiteral => false,
+            .Param => false,
+            .LParen => false,
+            .RParen => false,
+            .LBracket => false,
+            .RBracket => false,
+            .LBrace => false,
+            .RBrace => false,
+            .Comma => false,
+            .Semi => false,
+            .Dot => false,
+            .Colon => false,
+            .ColonColon => false,
+            .Arrow => false,
+            .Arrow2 => false,
+            .HashArrow => false,
+            .HashArrow2 => false,
+            .At => false,
+            .Bang => false,
+            .UnterminatedString => false,
+            .UnterminatedComment => false,
+            .UnterminatedJinja => false,
+            .Unknown => false,
+        }
+    } else {
+        false
+    }
+}
+
+priv fn Parser.word_is_infix(p: Parser, t: Token) -> bool {
+    let s = token_text(p.src, t)
+    std.text.eq_ignore_ascii_case(s, "OR") || std.text.eq_ignore_ascii_case(s, "AND") || std.text.eq_ignore_ascii_case(s, "LIKE") || std.text.eq_ignore_ascii_case(s, "ILIKE") || std.text.eq_ignore_ascii_case(s, "GLOB") || std.text.eq_ignore_ascii_case(s, "IN") || std.text.eq_ignore_ascii_case(s, "BETWEEN") || std.text.eq_ignore_ascii_case(s, "IS") || std.text.eq_ignore_ascii_case(s, "NOT") || std.text.eq_ignore_ascii_case(s, "SIMILAR")
+}
+
+priv fn Parser.infix_bp(p: Parser) -> u64 {
+    if p.at_kw("OR") { return 10 }
+    if p.at_kw("AND") { return 20 }
+    if p.at_kw("NOT") || p.at_kw("LIKE") || p.at_kw("ILIKE") || p.at_kw("GLOB") || p.at_kw("IN") || p.at_kw("BETWEEN") || p.at_kw("IS") || p.at_kw("SIMILAR") {
+        return 40
+    }
+    if p.peek() is .Some(t) {
+        match t.kind {
+            .Eq => 40,
+            .NotEq => 40,
+            .LtGt => 40,
+            .Lt => 40,
+            .LtEq => 40,
+            .Gt => 40,
+            .GtEq => 40,
+            .AtGt => 40,
+            .LtAt => 40,
+            .Question => 40,
+            .QuestionAmp => 40,
+            .QuestionPipe => 40,
+            .Tilde => 40,
+            .NotTilde => 40,
+            .TildeStar => 40,
+            .NotTildeStar => 40,
+            .Concat => 50,
+            .Plus => 60,
+            .Minus => 60,
+            .Star => 70,
+            .Slash => 70,
+            .Percent => 70,
+            .Caret => 75,
+            .Amp => 55,
+            .Pipe => 52,
+            .LtLt => 55,
+            .GtGt => 55,
+            .Hash => 55,
+            .FatArrow => 5,
+            .ColonEq => 5,
+            .Word => 40,
+            .Whitespace => 0,
+            .Newline => 0,
+            .LineComment => 0,
+            .BlockComment => 0,
+            .JinjaExpr => 0,
+            .JinjaStmt => 0,
+            .JinjaComment => 0,
+            .QuotedIdent => 0,
+            .StringLiteral => 0,
+            .NumberLiteral => 0,
+            .Param => 0,
+            .LParen => 0,
+            .RParen => 0,
+            .LBracket => 0,
+            .RBracket => 0,
+            .LBrace => 0,
+            .RBrace => 0,
+            .Comma => 0,
+            .Semi => 0,
+            .Dot => 0,
+            .Colon => 0,
+            .ColonColon => 0,
+            .Arrow => 0,
+            .Arrow2 => 0,
+            .HashArrow => 0,
+            .HashArrow2 => 0,
+            .At => 0,
+            .Bang => 0,
+            .UnterminatedString => 0,
+            .UnterminatedComment => 0,
+            .UnterminatedJinja => 0,
+            .Unknown => 0,
+        }
+    } else {
+        0
+    }
+}
+
+priv fn Parser.kw_after_lparen_is_query(p: Parser) -> bool {
+    let i = p.peek_index()
+    let j = next_nontrivia(p.tokens, i + 1)
+    if p.tokens.get_cloned(j) is .Some(t) {
+        if t.kind is .Word {
+            let s = token_text(p.src, t)
+            return std.text.eq_ignore_ascii_case(s, "SELECT") || std.text.eq_ignore_ascii_case(s, "WITH") || std.text.eq_ignore_ascii_case(s, "TABLE")
+        }
+        if t.kind is .LParen { return true }
+        if t.kind is .JinjaExpr || t.kind is .JinjaStmt { return false }
+    }
+    false
+}
+
+priv fn Parser.at_kw_ahead_select(p: Parser) -> bool {
+    p.kw_after_lparen_is_query()
+}
+
+priv fn Parser.kind_ahead2_fat_arrow(p: Parser) -> bool {
+    p.kind_ahead() is .Some(.FatArrow)
+}
+
+priv fn Parser.here_byte(p: Parser) -> u32 {
+    if p.tokens.get_cloned(p.pos) is .Some(t) { t.span.start } else { p.src.len().to_u32() }
+}
+
+priv fn Parser.here_span(p: Parser) -> Span {
+    if p.peek() is .Some(t) { t.span } else { Span { start: p.src.len().to_u32(), len: 0 } }
+}
+
+priv fn next_nontrivia(tokens: Vec<Token>, start: u64) -> u64 {
+    let i = start
+    while i < tokens.len() {
+        if tokens.get_cloned(i) is .Some(t) {
+            if t.kind.is_trivia() { i += 1 } else { return i }
+        } else {
+            return i
+        }
+    }
+    i
+}
