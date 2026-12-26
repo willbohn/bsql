@@ -24,7 +24,7 @@ Options:
 - `--check` — exit non-zero when files would change or have findings
 - `--fix` — apply safe lint fixes
 
-`lint` and `fmt` currently parse and validate arguments, then exit `0`. Unknown flags, missing flag values, invalid dialect/format, and unknown subcommands exit `2`.
+`lint` and `fmt` currently parse and validate arguments, then exit `0`. A bare `-` operand means stdin. Unknown flags, missing flag values, invalid dialect/format, unknown subcommands, and IO errors exit `2`. Exit `1` is reserved for lint or format differences.
 
 ## Development
 

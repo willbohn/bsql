@@ -69,6 +69,31 @@ test "double dash keeps flag-like paths" {
     }
 }
 
+test "bare dash is a stdin operand" {
+    match parse_ok(["lint", "-"]) {
+        .Lint { opts } => {
+            assert opts.paths.len() == 1
+            assert opts.paths[0] == "-"
+        },
+        _ => assert false,
+    }
+    match parse_ok(["fmt", "-"]) {
+        .Fmt { opts } => {
+            assert opts.paths.len() == 1
+            assert opts.paths[0] == "-"
+        },
+        _ => assert false,
+    }
+    match parse_ok(["lint", "--check", "-", "a.sql"]) {
+        .Lint { opts } => {
+            assert opts.paths.len() == 2
+            assert opts.paths[0] == "-"
+            assert opts.paths[1] == "a.sql"
+        },
+        _ => assert false,
+    }
+}
+
 test "unknown flag fails" {
     assert parse_err(["--bogus"]).contains("unknown flag")
     assert parse_err(["lint", "--nope"]).contains("unknown flag")
@@ -110,6 +135,8 @@ test "run exit codes and output" {
 
         assert run(["lint", "--dialect", "bigquery", "schema.sql"]) == 0
         assert run(["fmt", "--check", "--format", "json"]) == 0
+        assert run(["lint", "-"]) == 0
+        assert run(["fmt", "-"]) == 0
 
         assert run(["--bogus"]) == 2
         assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown flag")
