@@ -1,0 +1,8 @@
+namespace bsql
+
+/// Half-open byte range `[start, start + len)` in a source file.
+@derive(Copy, Eq)
+pub struct Span {
+    pub start: u32,
+    pub len: u32,
+}

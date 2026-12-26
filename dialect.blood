@@ -1,0 +1,29 @@
+namespace bsql
+
+/// SQL dialect selected by `--dialect`.
+@derive(Copy, Eq)
+pub enum Dialect {
+    Postgres,
+    Sqlite,
+    Snowflake,
+    BigQuery,
+}
+
+/// Parse a dialect name. Matching is ASCII case-insensitive.
+pub fn Dialect.from_str(s: str) -> Option<Dialect> {
+    if std.text.eq_ignore_ascii_case(s, "postgres") { return .Some(.Postgres) }
+    if std.text.eq_ignore_ascii_case(s, "sqlite") { return .Some(.Sqlite) }
+    if std.text.eq_ignore_ascii_case(s, "snowflake") { return .Some(.Snowflake) }
+    if std.text.eq_ignore_ascii_case(s, "bigquery") { return .Some(.BigQuery) }
+    .None
+}
+
+/// Canonical lowercase dialect name.
+pub fn Dialect.as_str(d: Dialect) -> str {
+    match d {
+        .Postgres => "postgres",
+        .Sqlite => "sqlite",
+        .Snowflake => "snowflake",
+        .BigQuery => "bigquery",
+    }
+}

@@ -1,0 +1,87 @@
+namespace bsql
+
+priv fn loc(text: str, offset: u32) -> (u32, u32) {
+    SourceFile.new("t.sql", text).line_col(offset)
+}
+
+test "empty file maps offset 0 to 1:1" {
+    let f = SourceFile.new("empty.sql", "")
+    assert f.line_starts.len() == 1
+    assert f.line_starts[0] == 0
+    let (line, col) = f.line_col(0)
+    assert line == 1
+    assert col == 1
+}
+
+test "single line without newline" {
+    assert loc("SELECT 1", 0) == (1, 1)
+    assert loc("SELECT 1", 6) == (1, 7)
+    assert loc("SELECT 1", 8) == (1, 9)
+}
+
+test "LF line breaks" {
+    let f = SourceFile.new("lf.sql", "ab\ncd\nef")
+    assert f.line_starts.len() == 3
+    assert f.line_starts[0] == 0
+    assert f.line_starts[1] == 3
+    assert f.line_starts[2] == 6
+    assert f.line_col(0) == (1, 1)
+    assert f.line_col(1) == (1, 2)
+    assert f.line_col(2) == (1, 3)
+    assert f.line_col(3) == (2, 1)
+    assert f.line_col(5) == (2, 3)
+    assert f.line_col(6) == (3, 1)
+    assert f.line_col(8) == (3, 3)
+}
+
+test "CRLF is one line break" {
+    let f = SourceFile.new("crlf.sql", "ab\r\ncd")
+    assert f.line_starts.len() == 2
+    assert f.line_starts[1] == 4
+    assert f.line_col(0) == (1, 1)
+    assert f.line_col(2) == (1, 3)
+    assert f.line_col(3) == (1, 4)
+    assert f.line_col(4) == (2, 1)
+    assert f.line_col(6) == (2, 3)
+}
+
+test "consecutive newlines make empty lines" {
+    let f = SourceFile.new("blank.sql", "a\n\nb")
+    assert f.line_starts.len() == 3
+    assert f.line_col(0) == (1, 1)
+    assert f.line_col(2) == (2, 1)
+    assert f.line_col(3) == (3, 1)
+}
+
+test "trailing newline starts a final empty line" {
+    let f = SourceFile.new("trail.sql", "a\n")
+    assert f.line_starts.len() == 2
+    assert f.line_starts[1] == 2
+    assert f.line_col(0) == (1, 1)
+    assert f.line_col(1) == (1, 2)
+    assert f.line_col(2) == (2, 1)
+}
+
+test "EOF offset past end clamps" {
+    assert loc("ab", 99) == (1, 3)
+    assert loc("a\n", 99) == (2, 1)
+}
+
+test "leading newline" {
+    let f = SourceFile.new("lead.sql", "\nxyz")
+    assert f.line_starts[1] == 1
+    assert f.line_col(0) == (1, 1)
+    assert f.line_col(1) == (2, 1)
+    assert f.line_col(4) == (2, 4)
+}
+
+test "binary search finds later lines" {
+    let text = "one\ntwo\nthree\nfour\nfive\n"
+    let f = SourceFile.new("many.sql", text)
+    assert f.line_col(0) == (1, 1)
+    assert f.line_col(4) == (2, 1)
+    assert f.line_col(8) == (3, 1)
+    assert f.line_col(14) == (4, 1)
+    assert f.line_col(19) == (5, 1)
+    assert f.line_col(24) == (6, 1)
+}

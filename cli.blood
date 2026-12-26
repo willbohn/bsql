@@ -1,0 +1,231 @@
+namespace bsql
+
+pub const VERSION: str = "0.1.0-dev"
+
+/// Output format selected by `--format`.
+@derive(Copy, Eq)
+pub enum Format {
+    Tty,
+    Diff,
+    Json,
+    Sarif,
+}
+
+/// Parse a format name. Matching is ASCII case-insensitive.
+pub fn Format.from_str(s: str) -> Option<Format> {
+    if std.text.eq_ignore_ascii_case(s, "tty") { return .Some(.Tty) }
+    if std.text.eq_ignore_ascii_case(s, "diff") { return .Some(.Diff) }
+    if std.text.eq_ignore_ascii_case(s, "json") { return .Some(.Json) }
+    if std.text.eq_ignore_ascii_case(s, "sarif") { return .Some(.Sarif) }
+    .None
+}
+
+/// Canonical lowercase format name.
+pub fn Format.as_str(f: Format) -> str {
+    match f {
+        .Tty => "tty",
+        .Diff => "diff",
+        .Json => "json",
+        .Sarif => "sarif",
+    }
+}
+
+/// Shared `lint` / `fmt` options.
+pub struct Options {
+    pub dialect: Option<Dialect>,
+    pub format: Option<Format>,
+    pub check: bool,
+    pub fix: bool,
+    pub paths: Vec<str>,
+}
+
+/// Parsed CLI command.
+pub enum Command {
+    Help,
+    Version,
+    Lint { opts: Options },
+    Fmt { opts: Options },
+}
+
+/// CLI parse failure. `main` maps this to exit code 2.
+pub struct CliError {
+    pub message: str,
+}
+
+pub fn usage_text() -> str {
+    """
+    bsql 0.1.0-dev — SQL formatter and linter
+
+    Usage:
+      bsql lint [options] [path...]
+      bsql fmt  [options] [path...]
+      bsql --help
+      bsql --version
+
+    Options:
+      --dialect <postgres|sqlite|snowflake|bigquery>
+      --format  <tty|diff|json|sarif>
+      --check   report whether files are formatted / lint-clean
+      --fix     apply safe lint fixes
+      -h, --help
+      -V, --version
+
+    """
+}
+
+/// Parse argv. `args` is `std.os.args()`: the first CLI argument, not the program name.
+pub fn parse_args(args: Vec<str>) -> Command fails { CliError } {
+    if args.is_empty() { return .Help }
+    if wants_help(args) { return .Help }
+    if wants_version(args) { return .Version }
+
+    let sub = args[0].clone()
+    if sub != "lint" && sub != "fmt" {
+        if sub.starts_with("-") {
+            fail CliError { message: "unknown flag '$sub'" }
+        }
+        fail CliError { message: "unknown subcommand '$sub'" }
+    }
+
+    let opts = parse_options(args)?
+    if sub == "lint" { .Lint { opts } } else { .Fmt { opts } }
+}
+
+/// Run the CLI and return the process exit code.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    try {
+        match parse_args(args)? {
+            .Help => {
+                std.sys.Stdio.write_out(usage_text())?
+                0
+            },
+            .Version => {
+                std.sys.Stdio.write_out("bsql $VERSION\n")?
+                0
+            },
+            .Lint { opts } => bind_stub(opts),
+            .Fmt { opts } => bind_stub(opts),
+        }
+    } catch {
+        CliError { message } => {
+            std.sys.Stdio.eprintln("bsql: $message")
+            2
+        },
+        std.sys.IoError { .. } => 2,
+    }
+}
+
+/// Bind parsed options to the shared types the later pipeline will use.
+/// File loading is still stubbed: an empty stdin `SourceFile` stands in until PR 2+.
+priv fn bind_stub(opts: Options) -> u8 {
+    let dialect = opts.dialect ?? .Postgres
+    let name = dialect.as_str()
+    let src = SourceFile.new("-", "")
+    let (line, col) = src.line_col(0)
+    if name.is_empty() || line != 1 || col != 1 { 1 } else { 0 }
+}
+
+priv fn parse_options(args: Vec<str>) -> Options fails { CliError } {
+    let dialect: Option<Dialect> = .None
+    let format: Option<Format> = .None
+    let check = false
+    let fix = false
+    let paths: Vec<str> = []
+    let i: u64 = 1
+    let n = args.len()
+    let end_flags = false
+
+    while i < n {
+        let a = args[i].clone()
+        if end_flags {
+            paths.push(a)
+            i += 1
+        } else if a == "--" {
+            end_flags = true
+            i += 1
+        } else if a == "--check" {
+            check = true
+            i += 1
+        } else if a == "--fix" {
+            fix = true
+            i += 1
+        } else if a == "--dialect" {
+            dialect = .Some(take_dialect(args, i)?)
+            i += 2
+        } else if a.starts_with("--dialect=") {
+            dialect = .Some(parse_dialect_value(flag_value(a, "--dialect="))?)
+            i += 1
+        } else if a == "--format" {
+            format = .Some(take_format(args, i)?)
+            i += 2
+        } else if a.starts_with("--format=") {
+            format = .Some(parse_format_value(flag_value(a, "--format="))?)
+            i += 1
+        } else if is_flag(a) {
+            fail CliError { message: "unknown flag '$a'" }
+        } else {
+            paths.push(a)
+            i += 1
+        }
+    }
+
+    Options { dialect, format, check, fix, paths }
+}
+
+priv fn take_dialect(args: Vec<str>, flag_at: u64) -> Dialect fails { CliError } {
+    parse_dialect_value(take_value(args, flag_at, "--dialect")?)?
+}
+
+priv fn take_format(args: Vec<str>, flag_at: u64) -> Format fails { CliError } {
+    parse_format_value(take_value(args, flag_at, "--format")?)?
+}
+
+priv fn take_value(args: Vec<str>, flag_at: u64, flag: str) -> str fails { CliError } {
+    if flag_at + 1 >= args.len() {
+        fail CliError { message: "missing value for '$flag'" }
+    }
+    let v = args[flag_at + 1].clone()
+    if is_flag(v) {
+        fail CliError { message: "missing value for '$flag'" }
+    }
+    v
+}
+
+priv fn parse_dialect_value(s: str) -> Dialect fails { CliError } {
+    let parsed = Dialect.from_str(s)
+    if parsed is .Some(d) { d } else {
+        fail CliError { message: "invalid dialect '$s' (expected postgres, sqlite, snowflake, or bigquery)" }
+    }
+}
+
+priv fn parse_format_value(s: str) -> Format fails { CliError } {
+    let parsed = Format.from_str(s)
+    if parsed is .Some(f) { f } else {
+        fail CliError { message: "invalid format '$s' (expected tty, diff, json, or sarif)" }
+    }
+}
+
+priv fn flag_value(arg: str, prefix: str) -> str {
+    arg[prefix.len()..].clone()
+}
+
+/// Bare `-` is the stdin operand, not a flag.
+priv fn is_flag(s: str) -> bool {
+    s.starts_with("-") && s != "-"
+}
+
+priv fn wants_help(args: Vec<str>) -> bool {
+    scan_flag(args, "-h", "--help")
+}
+
+priv fn wants_version(args: Vec<str>) -> bool {
+    scan_flag(args, "-V", "--version")
+}
+
+priv fn scan_flag(args: Vec<str>, short: str, long: str) -> bool {
+    for a in args {
+        if a == "--" { return false }
+        if a == short || a == long { return true }
+    }
+    false
+}

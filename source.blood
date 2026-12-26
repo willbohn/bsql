@@ -1,0 +1,57 @@
+namespace bsql
+
+/// Source text plus line-start offsets for O(log n) location lookup.
+pub struct SourceFile {
+    pub path: str,
+    pub text: str,
+    pub line_starts: Vec<u32>,
+}
+
+/// Build a `SourceFile` and index line starts.
+///
+/// Line breaks are `\n`. A `\r` immediately before `\n` stays on the same line
+/// (`\r\n` is one break). A trailing newline starts a final empty line so the
+/// EOF offset maps to `(last_line + 1, 1)`.
+pub fn SourceFile.new(path: str, text: str) -> SourceFile {
+    SourceFile {
+        path: path.clone(),
+        text: text.clone(),
+        line_starts: line_starts_of(text),
+    }
+}
+
+/// 1-based `(line, col)` for byte `offset`. Offsets past EOF clamp to EOF.
+pub fn SourceFile.line_col(f: SourceFile, offset: u32) -> (u32, u32) {
+    let n = f.text.len()
+    let off = if offset.to_u64() > n { n.to_u32() } else { offset }
+    let idx = line_index(f.line_starts, off)
+    let start = f.line_starts[idx]
+    ((idx + 1).to_u32(), off - start + 1)
+}
+
+priv fn line_starts_of(text: str) -> Vec<u32> {
+    let starts: Vec<u32> = []
+    starts.push(0)
+    let n = text.len()
+    for i in 0..n {
+        if text.byte(i) == '\n' {
+            starts.push((i + 1).to_u32())
+        }
+    }
+    starts
+}
+
+/// Largest index `i` with `starts[i] <= offset`. `starts` is non-empty and sorted.
+priv fn line_index(starts: Vec<u32>, offset: u32) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = starts.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if starts[mid] <= offset {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}

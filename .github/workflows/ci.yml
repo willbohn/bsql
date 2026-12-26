@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: |
+          if ! command -v clang >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+          clang --version
+
+      - name: Install Blood v0.0.23
+        run: |
+          set -eu
+          ver=0.0.23
+          host=linux-x86_64
+          dir="$HOME/.local/blood"
+          tmp=$(mktemp -d)
+          archive="blood-$ver-$host.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v$ver"
+          curl -fsSL "$base/$archive" -o "$tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+          (
+            cd -- "$tmp"
+            grep " $archive\$" SHA256SUMS.txt > archive.sha256
+            sha256sum -c archive.sha256
+          )
+          mkdir "$tmp/install"
+          tar -xzf "$tmp/$archive" -C "$tmp/install"
+          test -x "$tmp/install/blood"
+          test -s "$tmp/install/std-store/sysroot.k2"
+          mkdir -p "$HOME/.local"
+          mv "$tmp/install" "$dir"
+          echo "$dir" >> "$GITHUB_PATH"
+          "$dir/blood" --version | grep -F "blood 0.0.23"
+
+      - name: blood check
+        run: blood check
+
+      - name: blood lint
+        run: blood lint
+
+      - name: blood test
+        run: blood test
+
+      - name: blood build
+        run: blood build -o bsql
+
+      - name: Smoke-test bsql
+        run: |
+          set -eu
+          ./bsql --version
+          test "$(./bsql --version)" = "bsql 0.1.0-dev"
+          ./bsql --help >/dev/null
+          set +e
+          ./bsql --bogus >/dev/null 2>bogus.err
+          status=$?
+          set -e
+          test "$status" -eq 2
+          grep -F "unknown flag" bogus.err

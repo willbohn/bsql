@@ -1,0 +1,5 @@
+Package {
+    name: "bsql"
+    version: "0.1.0-dev"
+    entry: "bsql.main"
+}
