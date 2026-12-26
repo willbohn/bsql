@@ -32,13 +32,14 @@ test "help and version flags" {
 }
 
 test "lint and fmt parse flags and paths" {
-    match parse_ok(["lint", "--dialect", "Postgres", "--format", "SARIF", "--check", "a.sql", "b.sql"]) {
+    match parse_ok(["lint", "--dialect", "Postgres", "--format", "SARIF", "--check", "--config", "bsql.toml", "a.sql", "b.sql"]) {
         .Lint { opts } => {
             assert opts.dialect == .Some(.Postgres)
             assert opts.format == .Some(.Sarif)
             assert opts.check
             assert !opts.diff
             assert !opts.fix
+            assert opts.config == .Some("bsql.toml")
             assert opts.paths.len() == 2
             assert opts.paths[0] == "a.sql"
             assert opts.paths[1] == "b.sql"
@@ -131,6 +132,8 @@ test "run exit codes and output" {
         assert help.contains("--check")
         assert help.contains("--diff")
         assert help.contains("--fix")
+        assert help.contains("--config")
+        assert help.contains("text")
 
         std.sys.Stdio.Capture.clear_stdout()
         assert run([]) == 0
@@ -141,6 +144,22 @@ test "run exit codes and output" {
         assert run(["fmt", "--check", "--format", "json"]) == 0
         std.sys.Stdio.Capture.feed_text("SELECT 1;\n")
         assert run(["lint", "-"]) == 0
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("select 1;\n")
+        assert run(["lint", "-"]) == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("BSQL001")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("select 1;\n")
+        assert run(["lint", "--format", "json", "-"]) == 1
+        let lint_json = std.sys.Stdio.Capture.stdout_text()?
+        assert lint_json.contains("\"rule\":\"BSQL001\"")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("select 1;\n")
+        assert run(["lint", "--fix", "-"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("SELECT 1;")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["lint", "--format", "sarif", "tests/fixtures/bigquery.sql"]) == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("SARIF 2.1.0")
         std.sys.Stdio.Capture.feed_text("select 1;\n")
         assert run(["fmt", "-"]) == 0
         assert std.sys.Stdio.Capture.stdout_text()?.contains("SELECT 1;")

@@ -1,0 +1,358 @@
+namespace bsql
+
+/// Diagnostic severity.
+@derive(Copy, Eq)
+pub enum Severity {
+    Error,
+    Warning,
+    Note,
+}
+
+/// Canonical lowercase severity name.
+pub fn Severity.as_str(s: Severity) -> str {
+    match s {
+        .Error => "error",
+        .Warning => "warning",
+        .Note => "note",
+    }
+}
+
+/// One source edit: replace `span` with `replacement`.
+pub struct Edit {
+    pub span: Span,
+    pub replacement: str,
+}
+
+/// One lint finding. `fix` is present when the rule can rewrite the span safely.
+pub struct Diagnostic {
+    pub rule: str,
+    pub severity: Severity,
+    pub span: Span,
+    pub message: str,
+    pub fix: Option<Edit>,
+}
+
+/// Static metadata for one lint rule.
+pub struct RuleInfo {
+    pub code: str,
+    pub name: str,
+    pub description: str,
+    pub default_severity: Severity,
+    pub fixable: bool,
+}
+
+/// Lint output: remaining diagnostics, possibly rewritten source, and applied fix count.
+pub struct LintResult {
+    pub diagnostics: Vec<Diagnostic>,
+    pub fixed: str,
+    pub applied_fixes: u64,
+}
+
+const MAX_FIX_PASSES: u64 = 4
+
+/// Catalog of `BSQL000` plus the 12 core rules.
+pub fn all_rules() -> Vec<RuleInfo> {
+    let out: Vec<RuleInfo> = []
+    out.push(RuleInfo { code: "BSQL000", name: "parse-error", description: "SQL parse or lex error", default_severity: .Error, fixable: false })
+    out.push(RuleInfo { code: "BSQL001", name: "keyword-case", description: "SQL keywords must be uppercase", default_severity: .Warning, fixable: true })
+    out.push(RuleInfo { code: "BSQL002", name: "trailing-whitespace", description: "No trailing spaces or tabs at line ends", default_severity: .Warning, fixable: true })
+    out.push(RuleInfo { code: "BSQL003", name: "final-newline", description: "Non-empty files must end with a single newline", default_severity: .Warning, fixable: true })
+    out.push(RuleInfo { code: "BSQL004", name: "no-tabs", description: "No hard tab characters outside strings, comments, and Jinja", default_severity: .Warning, fixable: true })
+    out.push(RuleInfo { code: "BSQL005", name: "line-length", description: "Lines must not exceed max_line_length", default_severity: .Warning, fixable: false })
+    out.push(RuleInfo { code: "BSQL006", name: "select-star", description: "Discourage SELECT * and SELECT t.*", default_severity: .Warning, fixable: false })
+    out.push(RuleInfo { code: "BSQL007", name: "explicit-column-alias", description: "Require explicit AS for SELECT column aliases", default_severity: .Warning, fixable: true })
+    out.push(RuleInfo { code: "BSQL008", name: "distinct-with-group-by", description: "SELECT DISTINCT is redundant with GROUP BY", default_severity: .Warning, fixable: false })
+    out.push(RuleInfo { code: "BSQL009", name: "positional-order-group", description: "Avoid positional integers in ORDER BY or GROUP BY", default_severity: .Warning, fixable: false })
+    out.push(RuleInfo { code: "BSQL010", name: "unqualified-dml", description: "DELETE and UPDATE statements should include WHERE", default_severity: .Error, fixable: false })
+    out.push(RuleInfo { code: "BSQL011", name: "not-equal-style", description: "Prefer <> over !=", default_severity: .Warning, fixable: true })
+    out.push(RuleInfo { code: "BSQL012", name: "jinja-spacing", description: "Require a single space inside dbt/Jinja delimiters", default_severity: .Warning, fixable: true })
+    out
+}
+
+/// Look up rule metadata by code.
+pub fn rule_info(code: str) -> Option<RuleInfo> {
+    for r in all_rules() {
+        if r.code == code { return .Some(r.clone()) }
+    }
+    .None
+}
+
+/// True when `code` is a fixable rule.
+pub fn rule_fixable(code: str) -> bool {
+    if rule_info(code) is .Some(r) { r.fixable } else { false }
+}
+
+/// Lint `src` without applying fixes.
+pub fn lint_sql(src: str, dialect: Dialect, cfg: Config) -> LintResult {
+    let diagnostics = collect_diagnostics(src, dialect, cfg)
+    LintResult { diagnostics, fixed: src.clone(), applied_fixes: 0 }
+}
+
+/// Lint `src`, apply safe non-overlapping fixes for up to four passes, then re-lint.
+pub fn lint_fix(src: str, dialect: Dialect, cfg: Config) -> LintResult {
+    let current = src.clone()
+    let applied: u64 = 0
+    let pass: u64 = 0
+    while pass < MAX_FIX_PASSES {
+        let diags = collect_diagnostics(current, dialect, cfg)
+        let edits = fixes_of(diags)
+        if edits.is_empty() { break }
+        let (next, n) = apply_edits(current, edits)
+        if n == 0 || next == current { break }
+        applied += n
+        current = next
+        pass += 1
+    }
+    let diagnostics = collect_diagnostics(current, dialect, cfg)
+    LintResult { diagnostics, fixed: current, applied_fixes: applied }
+}
+
+/// Apply non-overlapping edits. Out-of-bounds, UTF-8-splitting, and overlapping edits are skipped.
+pub fn apply_edits(src: str, edits: Vec<Edit>) -> (str, u64) {
+    let ordered = edits.clone()
+    sort_edits(mut ordered)
+    let chosen: Vec<Edit> = []
+    let last_end: u64 = 0
+    let have_prev = false
+    for e in ordered {
+        if !edit_in_bounds(src, e) { continue }
+        let start = e.span.start.to_u64()
+        let end = start + e.span.len.to_u64()
+        if have_prev && start < last_end { continue }
+        chosen.push(e.clone())
+        last_end = end
+        have_prev = true
+    }
+    if chosen.is_empty() { return (src.clone(), 0) }
+    let out = ""
+    let cursor: u64 = 0
+    for e in chosen {
+        let start = e.span.start.to_u64()
+        let end = start + e.span.len.to_u64()
+        if start > cursor { out.push(src[cursor..start]) }
+        out.push(e.replacement)
+        cursor = end
+    }
+    if cursor < src.len() { out.push(src[cursor..src.len()]) }
+    (out, chosen.len())
+}
+
+/// Render diagnostics as `path:line:col: severity[RULE]: message` lines.
+pub fn format_diagnostics_text(path: str, src: str, diags: Vec<Diagnostic>) -> str {
+    let file = SourceFile.new(path, src)
+    let out = ""
+    for d in diags {
+        let (line, col) = file.line_col(d.span.start)
+        let sev = d.severity.as_str()
+        out.push("$path:$line:$col: $sev[${d.rule}]: ${d.message}\n")
+    }
+    out
+}
+
+/// Render diagnostics as a JSON array with safe string escaping.
+pub fn format_diagnostics_json(path: str, src: str, diags: Vec<Diagnostic>) -> str {
+    let file = SourceFile.new(path, src)
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("[")
+    let i: u64 = 0
+    for d in diags {
+        if i > 0 { buf.push_str(",") }
+        let (line, col) = file.line_col(d.span.start)
+        let sev = d.severity.as_str()
+        let fixable = d.fix.is_some() || rule_fixable(d.rule)
+        buf.push_str("{\"file\":")
+        std.json.push_str_with(mut buf, path, json_str_opts())
+        buf.push_str(",\"line\":")
+        buf.push_u64(line.to_u64())
+        buf.push_str(",\"col\":")
+        buf.push_u64(col.to_u64())
+        buf.push_str(",\"rule\":")
+        std.json.push_str_with(mut buf, d.rule, json_str_opts())
+        buf.push_str(",\"severity\":")
+        std.json.push_str_with(mut buf, sev, json_str_opts())
+        buf.push_str(",\"message\":")
+        std.json.push_str_with(mut buf, d.message, json_str_opts())
+        buf.push_str(",\"fixable\":")
+        buf.push_str(if fixable { "true" } else { "false" })
+        buf.push_str("}")
+        i += 1
+    }
+    buf.push_str("]")
+    buf.to_str() catch { std.Malformed { .. } => "[]" }
+}
+
+priv fn json_str_opts() -> std.json.PutStrOptions {
+    std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+}
+
+priv fn collect_diagnostics(src: str, dialect: Dialect, cfg: Config) -> Vec<Diagnostic> {
+    let parsed = parse(src, dialect)
+    let out: Vec<Diagnostic> = []
+    if cfg.rule_enabled("BSQL000") {
+        for d in parsed.diagnostics {
+            out.push(Diagnostic {
+                rule: "BSQL000",
+                severity: .Error,
+                span: d.span,
+                message: d.message.clone(),
+                fix: .None,
+            })
+        }
+    }
+    collect_rule_diagnostics(src, dialect, cfg, parsed.cst, mut out)
+    apply_noqa(src, parsed.cst.tokens, mut out)
+    keep_enabled(cfg, mut out)
+    sort_diagnostics(mut out)
+    out
+}
+
+priv fn keep_enabled(cfg: Config, mut diags: Vec<Diagnostic>) {
+    let kept: Vec<Diagnostic> = []
+    for d in diags {
+        if cfg.rule_enabled(d.rule) { kept.push(d.clone()) }
+    }
+    diags.clear()
+    for d in kept { diags.push(d.clone()) }
+}
+
+priv fn fixes_of(diags: Vec<Diagnostic>) -> Vec<Edit> {
+    let edits: Vec<Edit> = []
+    for d in diags {
+        if d.fix is .Some(e) { edits.push(e.clone()) }
+    }
+    edits
+}
+
+priv fn apply_noqa(src: str, tokens: Vec<Token>, mut diags: Vec<Diagnostic>) {
+    let file = SourceFile.new("", src)
+    let blanket: Vec<u32> = []
+    let targeted_line: Vec<u32> = []
+    let targeted_rule: Vec<str> = []
+    for tok in tokens {
+        if tok.kind is .LineComment {
+            let text = token_text(src, tok)
+            if noqa_blanket(text) {
+                let (line, _) = file.line_col(tok.span.start)
+                blanket.push(line)
+            } else {
+                let codes = noqa_codes(text)
+                if !codes.is_empty() {
+                    let (line, _) = file.line_col(tok.span.start)
+                    for c in codes {
+                        targeted_line.push(line)
+                        targeted_rule.push(c.clone())
+                    }
+                }
+            }
+        }
+    }
+    let kept: Vec<Diagnostic> = []
+    for d in diags {
+        let (line, _) = file.line_col(d.span.start)
+        if d.rule != "BSQL000" && line_listed(blanket, line) {
+            continue
+        }
+        if targeted_hit(targeted_line, targeted_rule, line, d.rule) {
+            continue
+        }
+        kept.push(d.clone())
+    }
+    diags.clear()
+    for d in kept { diags.push(d.clone()) }
+}
+
+priv fn noqa_blanket(text: view str) -> bool {
+    let body = comment_body(text)
+    let t = body.trim()
+    std.text.eq_ignore_ascii_case(t, "noqa")
+}
+
+priv fn noqa_codes(text: view str) -> Vec<str> {
+    let body = comment_body(text)
+    let t = body.trim()
+    let lower = std.text.ascii_lower_str(t)
+    if !lower.starts_with("noqa:") { return [] }
+    let rest = t[5..].clone()
+    let out: Vec<str> = []
+    let parts = std.text.split(rest, ",")
+    for p in parts {
+        let bits = std.text.split_whitespace(p)
+        for b in bits {
+            if !b.is_empty() { out.push(std.text.ascii_upper_str(b)) }
+        }
+    }
+    out
+}
+
+priv fn comment_body(text: view str) -> str {
+    if text.starts_with("--") { return text[2..].clone() }
+    if text.starts_with("#") { return text[1..].clone() }
+    text.clone()
+}
+
+priv fn line_listed(lines: Vec<u32>, line: u32) -> bool {
+    for n in lines {
+        if n == line { return true }
+    }
+    false
+}
+
+priv fn targeted_hit(lines: Vec<u32>, rules: Vec<str>, line: u32, rule: str) -> bool {
+    let i: u64 = 0
+    while i < lines.len() && i < rules.len() {
+        if lines[i] == line && std.text.eq_ignore_ascii_case(rules[i], rule) { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn sort_diagnostics(mut diags: Vec<Diagnostic>) {
+    let n = diags.len()
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 && diag_less(diags[j], diags[j - 1]) {
+            let tmp = diags[j].clone()
+            diags[j] = diags[j - 1].clone()
+            diags[j - 1] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn diag_less(a: Diagnostic, b: Diagnostic) -> bool {
+    if a.span.start != b.span.start { return a.span.start < b.span.start }
+    if a.span.len != b.span.len { return a.span.len < b.span.len }
+    a.rule < b.rule
+}
+
+priv fn sort_edits(mut edits: Vec<Edit>) {
+    let n = edits.len()
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 && edit_less(edits[j], edits[j - 1]) {
+            let tmp = edits[j].clone()
+            edits[j] = edits[j - 1].clone()
+            edits[j - 1] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn edit_less(a: Edit, b: Edit) -> bool {
+    if a.span.start != b.span.start { return a.span.start < b.span.start }
+    a.span.len < b.span.len
+}
+
+priv fn edit_in_bounds(src: str, e: Edit) -> bool {
+    let start = e.span.start.to_u64()
+    let len = e.span.len.to_u64()
+    if start > src.len() { return false }
+    if start + len > src.len() { return false }
+    if !src.is_char_boundary(start) { return false }
+    if !src.is_char_boundary(start + len) { return false }
+    true
+}

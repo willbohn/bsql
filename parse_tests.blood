@@ -127,6 +127,8 @@ test "core statement types produce expected nodes" {
     assert sel.cst.has_kind(.LimitClause)
 
     let cte = assert_clean_parse("WITH RECURSIVE c(x) AS (SELECT 1) SELECT * FROM c", .Postgres)
+    let qstar = assert_clean_parse("SELECT t.* FROM t", .Postgres)
+    assert qstar.cst.has_kind(.StarExpr)
     assert cte.cst.has_kind(.WithClause)
     assert cte.cst.has_kind(.Cte)
 

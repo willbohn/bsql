@@ -6,6 +6,7 @@ pub const VERSION: str = "0.1.0-dev"
 @derive(Copy, Eq)
 pub enum Format {
     Tty,
+    Text,
     Diff,
     Json,
     Sarif,
@@ -14,6 +15,7 @@ pub enum Format {
 /// Parse a format name. Matching is ASCII case-insensitive.
 pub fn Format.from_str(s: str) -> Option<Format> {
     if std.text.eq_ignore_ascii_case(s, "tty") { return .Some(.Tty) }
+    if std.text.eq_ignore_ascii_case(s, "text") { return .Some(.Text) }
     if std.text.eq_ignore_ascii_case(s, "diff") { return .Some(.Diff) }
     if std.text.eq_ignore_ascii_case(s, "json") { return .Some(.Json) }
     if std.text.eq_ignore_ascii_case(s, "sarif") { return .Some(.Sarif) }
@@ -24,6 +26,7 @@ pub fn Format.from_str(s: str) -> Option<Format> {
 pub fn Format.as_str(f: Format) -> str {
     match f {
         .Tty => "tty",
+        .Text => "text",
         .Diff => "diff",
         .Json => "json",
         .Sarif => "sarif",
@@ -37,6 +40,7 @@ pub struct Options {
     pub check: bool,
     pub diff: bool,
     pub fix: bool,
+    pub config: Option<str>,
     pub paths: Vec<str>,
 }
 
@@ -65,7 +69,8 @@ pub fn usage_text() -> str {
 
     Options:
       --dialect <postgres|sqlite|snowflake|bigquery>
-      --format  <tty|diff|json|sarif>
+      --format  <text|tty|diff|json|sarif>
+      --config  <path>
       --check   exit 1 if files would change or have lint findings
       --diff    print a unified diff and exit 1 if files would change
       --fix     apply safe lint fixes
@@ -105,11 +110,15 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
                 std.sys.Stdio.write_out("bsql $VERSION\n")?
                 0
             },
-            .Lint { opts } => parse_inputs(opts)?,
+            .Lint { opts } => lint_inputs(opts)?,
             .Fmt { opts } => format_inputs(opts)?,
         }
     } catch {
         CliError { message } => {
+            std.sys.Stdio.eprintln("bsql: $message")
+            2
+        },
+        ConfigError { message } => {
             std.sys.Stdio.eprintln("bsql: $message")
             2
         },
@@ -156,43 +165,77 @@ priv fn format_inputs(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } f
     if (opts.check || want_diff) && any_changed { 1 } else { 0 }
 }
 
-/// Load each operand and run the lossless lexer and parser. Lint rules land later.
-priv fn parse_inputs(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let dialect = opts.dialect ?? .Postgres
-    let dialect_name = dialect.as_str()
-    if opts.paths.is_empty() {
-        return parse_one("-", read_stdin()?, dialect, dialect_name)
+/// Lint each operand with the rule engine, optional `--fix`, and text/JSON output.
+priv fn lint_inputs(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { CliError, ConfigError, std.sys.IoError, std.Malformed } {
+    if opts.format is .Some(.Sarif) {
+        fail CliError { message: "SARIF 2.1.0 output arrives in PR 6" }
     }
-    for path in opts.paths {
-        let text = if path == "-" { read_stdin()? } else { std.sys.Fs.read_text(path)? }
-        let status = parse_one(path, text, dialect, dialect_name)
-        if status != 0 { return status }
+    let cfg = load_config(opts.config)?
+    let dialect = opts.dialect ?? (cfg.dialect ?? .Postgres)
+    let format = opts.format ?? .Text
+    let paths = opts.paths.clone()
+    if paths.is_empty() { paths.push("-") }
+    let any = false
+    for path in paths {
+        let stdin = path == "-"
+        let text = if stdin { read_stdin()? } else { std.sys.Fs.read_text(path)? }
+        if !lossless_ok(path, text, dialect) { return 2 }
+        let result = if opts.fix { lint_fix(text, dialect, cfg) } else { lint_sql(text, dialect, cfg) }
+        if opts.fix {
+            if stdin {
+                std.sys.Stdio.write_out(result.fixed)?
+            } else if result.fixed != text {
+                std.sys.write_text(path, result.fixed)?
+            }
+        }
+        if !result.diagnostics.is_empty() { any = true }
+        let report_src = if opts.fix { result.fixed.clone() } else { text.clone() }
+        let label = if stdin { "-" } else { path.clone() }
+        if format is .Json {
+            let json = format_diagnostics_json(label, report_src, result.diagnostics)
+            if opts.fix && stdin {
+                std.sys.Stdio.eprintln(json)
+            } else {
+                std.sys.Stdio.write_out("$json\n")?
+            }
+        } else {
+            let rendered = format_diagnostics_text(label, report_src, result.diagnostics)
+            if !rendered.is_empty() {
+                if opts.fix && stdin {
+                    std.sys.Stdio.eprintln(rendered)
+                } else {
+                    std.sys.Stdio.write_out(rendered)?
+                }
+            }
+        }
     }
-    0
+    if any { 1 } else { 0 }
 }
 
 priv fn read_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
 }
 
-/// Lex and parse `text`, confirming the CST reconstructs the source.
-priv fn parse_one(path: str, text: str, dialect: Dialect, dialect_name: str) -> u8 {
+/// Confirm the lossless lexer and parser still reconstruct `text`.
+priv fn lossless_ok(path: str, text: str, dialect: Dialect) -> bool {
     let src = SourceFile.new(path, text)
-    if dialect_name.is_empty() { return 2 }
+    let dialect_name = dialect.as_str()
+    if dialect_name.is_empty() { return false }
     let lexed = lex(src.text, dialect)
     let covered: u64 = 0
     for t in lexed.tokens {
         covered += token_text(src.text, t).len()
     }
-    if covered != src.text.len() { return 2 }
-    if next_token(src.text, dialect, src.text.len()) is .Some(_) { return 2 }
+    if covered != src.text.len() { return false }
+    if next_token(src.text, dialect, src.text.len()) is .Some(_) { return false }
     let parsed = parse(src.text, dialect)
-    if !parsed.cst.has_kind(.File) { return 2 }
-    if parsed.cst.count_kind(.File) == 0 { return 2 }
-    if parsed.cst.reconstruct(src.text) != src.text { return 2 }
-    if span_text(src.text, Span { start: 0, len: 0 }).len() != 0 { return 2 }
+    if !parsed.cst.has_kind(.File) { return false }
+    if parsed.cst.count_kind(.File) == 0 { return false }
+    if parsed.cst.reconstruct(src.text) != src.text { return false }
+    if parsed.cst.leaf_token_indices().len() != parsed.cst.tokens.len() { return false }
+    if span_text(src.text, Span { start: 0, len: 0 }).len() != 0 { return false }
     let (line, col) = src.line_col(0)
-    if line != 1 || col != 1 { 2 } else { 0 }
+    line == 1 && col == 1
 }
 
 priv fn parse_options(args: Vec<str>) -> Options fails { CliError } {
@@ -201,6 +244,7 @@ priv fn parse_options(args: Vec<str>) -> Options fails { CliError } {
     let check = false
     let diff = false
     let fix = false
+    let config: Option<str> = .None
     let paths: Vec<str> = []
     let i: u64 = 1
     let n = args.len()
@@ -235,6 +279,12 @@ priv fn parse_options(args: Vec<str>) -> Options fails { CliError } {
         } else if a.starts_with("--format=") {
             format = .Some(parse_format_value(flag_value(a, "--format="))?)
             i += 1
+        } else if a == "--config" {
+            config = .Some(take_value(args, i, "--config")?)
+            i += 2
+        } else if a.starts_with("--config=") {
+            config = .Some(flag_value(a, "--config="))
+            i += 1
         } else if is_flag(a) {
             fail CliError { message: "unknown flag '$a'" }
         } else {
@@ -243,7 +293,7 @@ priv fn parse_options(args: Vec<str>) -> Options fails { CliError } {
         }
     }
 
-    Options { dialect, format, check, diff, fix, paths }
+    Options { dialect, format, check, diff, fix, config, paths }
 }
 
 priv fn take_dialect(args: Vec<str>, flag_at: u64) -> Dialect fails { CliError } {
@@ -275,7 +325,7 @@ priv fn parse_dialect_value(s: str) -> Dialect fails { CliError } {
 priv fn parse_format_value(s: str) -> Format fails { CliError } {
     let parsed = Format.from_str(s)
     if parsed is .Some(f) { f } else {
-        fail CliError { message: "invalid format '$s' (expected tty, diff, json, or sarif)" }
+        fail CliError { message: "invalid format '$s' (expected text, tty, diff, json, or sarif)" }
     }
 }
 

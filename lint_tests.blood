@@ -1,0 +1,255 @@
+namespace bsql
+
+priv fn lint_pg(src: str) -> LintResult {
+    lint_sql(src, .Postgres, Config.default())
+}
+
+priv fn fix_pg(src: str) -> LintResult {
+    lint_fix(src, .Postgres, Config.default())
+}
+
+priv fn has_rule(diags: Vec<Diagnostic>, code: str) -> bool {
+    for d in diags {
+        if d.rule == code { return true }
+    }
+    false
+}
+
+priv fn rule_count(diags: Vec<Diagnostic>, code: str) -> u64 {
+    let n: u64 = 0
+    for d in diags {
+        if d.rule == code { n += 1 }
+    }
+    n
+}
+
+priv fn assert_clean_after_fix(src: str, code: str) {
+    let fixed = fix_pg(src)
+    assert !has_rule(fixed.diagnostics, code)
+    let again = lint_pg(fixed.fixed)
+    assert !has_rule(again.diagnostics, code)
+}
+
+test "BSQL000 surfaces parse errors" {
+    let r = lint_pg("SELECT FROM;\n")
+    assert has_rule(r.diagnostics, "BSQL000")
+}
+
+test "BSQL001 keyword case flags lowercase keywords only" {
+    let bad = lint_pg("select id from t;\n")
+    assert has_rule(bad.diagnostics, "BSQL001")
+    let good = lint_pg("SELECT id FROM t;\n")
+    assert !has_rule(good.diagnostics, "BSQL001")
+    let ident = lint_pg("SELECT \"select\" FROM t;\n")
+    assert !has_rule(ident.diagnostics, "BSQL001")
+    let jinja = lint_pg("SELECT {{ ref('select') }} FROM t;\n")
+    assert !has_rule(jinja.diagnostics, "BSQL001")
+    let strs = lint_pg("SELECT 'select' FROM t;\n")
+    assert !has_rule(strs.diagnostics, "BSQL001")
+    let comments = lint_pg("SELECT 1 -- select\n;\n")
+    assert !has_rule(comments.diagnostics, "BSQL001")
+    assert_clean_after_fix("select id from t;\n", "BSQL001")
+    assert fix_pg("select id from t;\n").fixed.contains("SELECT")
+}
+
+test "BSQL002 trailing whitespace skips protected ranges" {
+    let bad = lint_pg("SELECT 1;  \n")
+    assert has_rule(bad.diagnostics, "BSQL002")
+    let good = lint_pg("SELECT 1;\n")
+    assert !has_rule(good.diagnostics, "BSQL002")
+    let multi = lint_pg("SELECT '\n  \n' AS s;\n")
+    assert !has_rule(multi.diagnostics, "BSQL002")
+    let block = lint_pg("SELECT 1 /*  \n  */;\n")
+    assert !has_rule(block.diagnostics, "BSQL002")
+    assert_clean_after_fix("SELECT 1;  \n", "BSQL002")
+    assert fix_pg("SELECT 1;  \n").fixed == "SELECT 1;\n"
+}
+
+test "BSQL003 final newline" {
+    assert !has_rule(lint_pg("").diagnostics, "BSQL003")
+    assert has_rule(lint_pg("SELECT 1;").diagnostics, "BSQL003")
+    assert has_rule(lint_pg("SELECT 1;\n\n").diagnostics, "BSQL003")
+    assert !has_rule(lint_pg("SELECT 1;\n").diagnostics, "BSQL003")
+    assert_clean_after_fix("SELECT 1;", "BSQL003")
+    assert fix_pg("SELECT 1;").fixed == "SELECT 1;\n"
+    assert_clean_after_fix("SELECT 1;\n\n", "BSQL003")
+}
+
+test "BSQL004 no tabs outside strings comments and jinja" {
+    let bad = lint_pg("SELECT\t1;\n")
+    assert has_rule(bad.diagnostics, "BSQL004")
+    let in_str = lint_pg("SELECT '\t' AS s;\n")
+    assert !has_rule(in_str.diagnostics, "BSQL004")
+    let in_cmt = lint_pg("SELECT 1 --\tkeep\n;\n")
+    assert !has_rule(in_cmt.diagnostics, "BSQL004")
+    assert_clean_after_fix("SELECT\t1;\n", "BSQL004")
+    assert fix_pg("SELECT\t1;\n").fixed == "SELECT    1;\n"
+}
+
+test "BSQL005 line length uses max_line_length" {
+    let long = "SELECT 1234567890;\n"
+    let cfg = Config.default()
+    cfg.max_line_length = 10
+    let r = lint_sql(long, .Postgres, cfg)
+    assert has_rule(r.diagnostics, "BSQL005")
+    let ok = lint_sql("SELECT 1;\n", .Postgres, Config.default())
+    assert !has_rule(ok.diagnostics, "BSQL005")
+}
+
+test "BSQL006 select star skips count and exists" {
+    assert has_rule(lint_pg("SELECT * FROM t;\n").diagnostics, "BSQL006")
+    assert has_rule(lint_pg("SELECT t.* FROM t;\n").diagnostics, "BSQL006")
+    assert !has_rule(lint_pg("SELECT COUNT(*) FROM t;\n").diagnostics, "BSQL006")
+    assert !has_rule(lint_pg("SELECT 1 FROM t WHERE EXISTS (SELECT * FROM u);\n").diagnostics, "BSQL006")
+    assert !has_rule(lint_pg("SELECT id FROM t;\n").diagnostics, "BSQL006")
+}
+
+test "BSQL007 explicit column alias" {
+    let bad = lint_pg("SELECT a b FROM t;\n")
+    assert has_rule(bad.diagnostics, "BSQL007")
+    let good = lint_pg("SELECT a AS b FROM t;\n")
+    assert !has_rule(good.diagnostics, "BSQL007")
+    assert_clean_after_fix("SELECT a b FROM t;\n", "BSQL007")
+    assert fix_pg("SELECT a b FROM t;\n").fixed.contains("AS b")
+}
+
+test "BSQL008 distinct with group by" {
+    assert has_rule(lint_pg("SELECT DISTINCT a FROM t GROUP BY a;\n").diagnostics, "BSQL008")
+    assert !has_rule(lint_pg("SELECT DISTINCT a FROM t;\n").diagnostics, "BSQL008")
+    assert !has_rule(lint_pg("SELECT a FROM t GROUP BY a;\n").diagnostics, "BSQL008")
+}
+
+test "BSQL009 positional order and group" {
+    assert has_rule(lint_pg("SELECT a FROM t ORDER BY 1;\n").diagnostics, "BSQL009")
+    assert has_rule(lint_pg("SELECT a FROM t GROUP BY 1, 2;\n").diagnostics, "BSQL009")
+    assert !has_rule(lint_pg("SELECT a FROM t ORDER BY a;\n").diagnostics, "BSQL009")
+    assert !has_rule(lint_pg("SELECT a FROM t GROUP BY a;\n").diagnostics, "BSQL009")
+}
+
+test "BSQL010 unqualified dml" {
+    assert has_rule(lint_pg("DELETE FROM t;\n").diagnostics, "BSQL010")
+    assert has_rule(lint_pg("UPDATE t SET a = 1;\n").diagnostics, "BSQL010")
+    assert !has_rule(lint_pg("DELETE FROM t WHERE a = 1;\n").diagnostics, "BSQL010")
+    assert !has_rule(lint_pg("UPDATE t SET a = 1 WHERE b = 2;\n").diagnostics, "BSQL010")
+}
+
+test "BSQL011 not-equal style" {
+    assert has_rule(lint_pg("SELECT 1 WHERE 1 != 2;\n").diagnostics, "BSQL011")
+    assert !has_rule(lint_pg("SELECT 1 WHERE 1 <> 2;\n").diagnostics, "BSQL011")
+    assert_clean_after_fix("SELECT 1 WHERE 1 != 2;\n", "BSQL011")
+    assert fix_pg("SELECT 1 WHERE 1 != 2;\n").fixed.contains("<>")
+}
+
+test "BSQL012 jinja spacing preserves trim markers" {
+    assert has_rule(lint_pg("SELECT {{ref('x')}};\n").diagnostics, "BSQL012")
+    assert has_rule(lint_pg("{%if x%}\nSELECT 1;\n{%endif%}\n").diagnostics, "BSQL012")
+    assert !has_rule(lint_pg("SELECT {{ ref('x') }};\n").diagnostics, "BSQL012")
+    assert !has_rule(lint_pg("SELECT '{{ref('x')}}';\n").diagnostics, "BSQL012")
+    assert !has_rule(lint_pg("SELECT 1 -- {{ref('x')}}\n;\n").diagnostics, "BSQL012")
+    assert_clean_after_fix("SELECT {{ref('x')}};\n", "BSQL012")
+    assert fix_pg("SELECT {{ref('x')}};\n").fixed.contains("{{ ref('x') }}")
+    let trimmed = fix_pg("SELECT {{-ref('x')-}};\n")
+    assert trimmed.fixed.contains("{{- ref('x') -}}")
+    assert !has_rule(lint_pg("SELECT {{- ref('x') -}};\n").diagnostics, "BSQL012")
+}
+
+test "noqa blanket and targeted suppressions" {
+    let blanket = lint_pg("select 1; -- noqa\n")
+    assert !has_rule(blanket.diagnostics, "BSQL001")
+    let targeted = lint_pg("select * from t; -- noqa: BSQL001\n")
+    assert !has_rule(targeted.diagnostics, "BSQL001")
+    assert has_rule(targeted.diagnostics, "BSQL006")
+    let both = lint_pg("select * from t; -- noqa: bsql001, BSQL006\n")
+    assert !has_rule(both.diagnostics, "BSQL001")
+    assert !has_rule(both.diagnostics, "BSQL006")
+    let parse = lint_pg("SELECT FROM; -- noqa\n")
+    assert has_rule(parse.diagnostics, "BSQL000")
+    let parse_listed = lint_pg("SELECT FROM; -- noqa: BSQL000\n")
+    assert !has_rule(parse_listed.diagnostics, "BSQL000")
+}
+
+test "diagnostics sort by span then rule" {
+    let r = lint_pg("select 1 != 2;\n")
+    assert r.diagnostics.len() >= 2
+    let i: u64 = 1
+    while i < r.diagnostics.len() {
+        let a = r.diagnostics[i - 1]
+        let b = r.diagnostics[i]
+        assert a.span.start < b.span.start || (a.span.start == b.span.start && a.span.len <= b.span.len)
+        i += 1
+    }
+}
+
+test "apply_edits skips overlapping and out of bounds edits" {
+    let src = "abcdef"
+    let edits: Vec<Edit> = []
+    edits.push(Edit { span: Span { start: 1, len: 3 }, replacement: "XX" })
+    edits.push(Edit { span: Span { start: 2, len: 2 }, replacement: "YY" })
+    edits.push(Edit { span: Span { start: 10, len: 1 }, replacement: "Z" })
+    let (out, n) = apply_edits(src, edits)
+    assert n == 1
+    assert out == "aXXef"
+    let bad: Vec<Edit> = []
+    bad.push(Edit { span: Span { start: 0, len: 99 }, replacement: "nope" })
+    let (same, z) = apply_edits(src, bad)
+    assert z == 0
+    assert same == src
+}
+
+test "bsql.toml parsing and rule selection" {
+    let cfg = parse_config("""
+        dialect = "sqlite"
+        max_line_length = 80
+        indent_width = 2
+        uppercase_keywords = true
+        select_rules = ["BSQL001"]
+        exclude_rules = []
+        """) catch { ConfigError { message } => {
+        assert false
+        Config.default()
+    } }
+    assert cfg.dialect == .Some(.Sqlite)
+    assert cfg.max_line_length == 80
+    assert cfg.indent_width == 2
+    assert cfg.uppercase_keywords
+    assert cfg.rule_enabled("BSQL001")
+    assert !cfg.rule_enabled("BSQL006")
+    assert cfg.rule_enabled("BSQL000")
+
+    let excluded = parse_config("exclude_rules = [\"keyword-case\"]\n") catch { ConfigError { message } => {
+        assert false
+        Config.default()
+    } }
+    assert !excluded.rule_enabled("BSQL001")
+    let skipped = lint_sql("select 1;\n", .Postgres, excluded)
+    assert !has_rule(skipped.diagnostics, "BSQL001")
+
+    match try parse_config("unknown = 1\n") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message.contains("unknown key"),
+    }
+    match try parse_config("max_line_length = \"nope\"\n") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message.contains("integer"),
+    }
+}
+
+test "json output is valid and escaped" {
+    let r = lint_pg("select 1;\n")
+    let json = format_diagnostics_json("q.sql", "select 1;\n", r.diagnostics)
+    assert json.starts_with("[")
+    assert json.ends_with("]")
+    assert json.contains("\"rule\":")
+    assert json.contains("BSQL001")
+    assert json.contains("\"file\":\"q.sql\"")
+    assert json.contains("\"fixable\":true")
+    let quoted = format_diagnostics_json("a\"b.sql", "select 1;\n", r.diagnostics)
+    assert quoted.contains("a\\\"b.sql")
+}
+
+test "rule catalog lists twelve core rules" {
+    assert all_rules().len() == 13
+    assert rule_fixable("BSQL001")
+    assert !rule_fixable("BSQL006")
+    assert rule_count(lint_pg("SELECT 1;\n").diagnostics, "BSQL001") == 0
+}
