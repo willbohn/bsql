@@ -1,0 +1,159 @@
+namespace bsql
+
+/// One linted input contributing diagnostics to a SARIF run.
+pub struct SarifFile {
+    pub path: str,
+    pub src: str,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Normalize a lint path into a SARIF `artifactLocation.uri`.
+pub fn sarif_uri(path: str) -> str {
+    if path == "-" { return "stdin" }
+    let slashed = path.replace("\\", "/")
+    let stripped = strip_leading_dot_slash(slashed)
+    percent_encode_uri(stripped)
+}
+
+/// Emit one SARIF 2.1.0 document covering every file in `files`.
+pub fn format_sarif(files: Vec<SarifFile>) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"$$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{")
+    buf.push_str("\"tool\":{\"driver\":{")
+    buf.push_str("\"name\":\"bsql\",")
+    buf.push_str("\"version\":")
+    std.json.push_str_with(mut buf, VERSION, sarif_json_opts())
+    buf.push_str(",\"informationUri\":\"https://github.com/willbohn/bsql\",")
+    buf.push_str("\"rules\":")
+    write_rules(mut buf)
+    buf.push_str("}},\"results\":[")
+    let first = true
+    for file in files {
+        let src = SourceFile.new(file.path, file.src)
+        let uri = sarif_uri(file.path)
+        for d in file.diagnostics {
+            if !first { buf.push_str(",") }
+            write_result(mut buf, src, uri, d)
+            first = false
+        }
+    }
+    buf.push_str("]}]}")
+    buf.to_str() catch { std.Malformed { .. } => "{\"$$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"bsql\"}},\"results\":[]}]}" }
+}
+
+priv fn write_rules(mut buf: std.bytes.Bytes) {
+    buf.push_str("[")
+    let i: u64 = 0
+    for r in all_rules() {
+        if i > 0 { buf.push_str(",") }
+        buf.push_str("{\"id\":")
+        std.json.push_str_with(mut buf, r.code, sarif_json_opts())
+        buf.push_str(",\"name\":")
+        std.json.push_str_with(mut buf, r.name, sarif_json_opts())
+        buf.push_str(",\"shortDescription\":{\"text\":")
+        std.json.push_str_with(mut buf, r.description, sarif_json_opts())
+        buf.push_str("},\"fullDescription\":{\"text\":")
+        std.json.push_str_with(mut buf, r.description, sarif_json_opts())
+        buf.push_str("},\"defaultConfiguration\":{\"level\":")
+        std.json.push_str_with(mut buf, r.default_severity.as_str(), sarif_json_opts())
+        buf.push_str("}}")
+        i += 1
+    }
+    buf.push_str("]")
+}
+
+priv fn write_result(mut buf: std.bytes.Bytes, src: SourceFile, uri: str, d: Diagnostic) {
+    buf.push_str("{\"ruleId\":")
+    std.json.push_str_with(mut buf, d.rule, sarif_json_opts())
+    if rule_index(d.rule) is .Some(idx) {
+        buf.push_str(",\"ruleIndex\":")
+        buf.push_u64(idx)
+    }
+    buf.push_str(",\"level\":")
+    std.json.push_str_with(mut buf, d.severity.as_str(), sarif_json_opts())
+    buf.push_str(",\"message\":{\"text\":")
+    std.json.push_str_with(mut buf, d.message, sarif_json_opts())
+    buf.push_str("},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":")
+    std.json.push_str_with(mut buf, uri, sarif_json_opts())
+    buf.push_str("},\"region\":")
+    write_region(mut buf, src, d.span)
+    buf.push_str("}}]}")
+}
+
+priv fn write_region(mut buf: std.bytes.Bytes, src: SourceFile, span: Span) {
+    let (start_line, start_col, end_line, end_col) = src.span_region(span)
+    buf.push_str("{\"startLine\":")
+    buf.push_u64(start_line.to_u64())
+    buf.push_str(",\"startColumn\":")
+    buf.push_u64(start_col.to_u64())
+    let nonempty = span.len > 0 && (end_line > start_line || end_col > start_col)
+    if nonempty {
+        buf.push_str(",\"endLine\":")
+        buf.push_u64(end_line.to_u64())
+        buf.push_str(",\"endColumn\":")
+        buf.push_u64(end_col.to_u64())
+    }
+    buf.push_str("}")
+}
+
+priv fn rule_index(code: str) -> Option<u64> {
+    let i: u64 = 0
+    for r in all_rules() {
+        if r.code == code { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn sarif_json_opts() -> std.json.PutStrOptions {
+    std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+}
+
+priv fn strip_leading_dot_slash(path: str) -> str {
+    let out = path.clone()
+    while out.starts_with("./") {
+        out = out[2..].clone()
+    }
+    out
+}
+
+priv fn percent_encode_uri(path: str) -> str {
+    let out = ""
+    let n = path.len()
+    let i: u64 = 0
+    while i < n {
+        let b = path.byte(i)
+        if uri_passthrough(b) {
+            out.push(std.text.from_scalar(b.to_u32()))
+        } else {
+            out.push("%")
+            out.push(hex_byte(b))
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn uri_passthrough(b: u8) -> bool {
+    if b >= 'A' && b <= 'Z' { return true }
+    if b >= 'a' && b <= 'z' { return true }
+    if b >= '0' && b <= '9' { return true }
+    b == '-' || b == '.' || b == '_' || b == '~' || b == '/'
+}
+
+priv fn hex_byte(b: u8) -> str {
+    let hi = b / 16
+    let lo = b % 16
+    let out = ""
+    out.push(hex_digit(hi))
+    out.push(hex_digit(lo))
+    out
+}
+
+priv fn hex_digit(n: u8) -> str {
+    if n < 10 {
+        std.text.from_scalar((n + '0').to_u32())
+    } else {
+        std.text.from_scalar((n - 10 + 'A').to_u32())
+    }
+}

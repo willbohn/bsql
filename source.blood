@@ -21,12 +21,35 @@ pub fn SourceFile.new(path: str, text: str) -> SourceFile {
 }
 
 /// 1-based `(line, col)` for byte `offset`. Offsets past EOF clamp to EOF.
+///
+/// `col` counts UTF-8 code points from the start of the line, not raw bytes.
 pub fn SourceFile.line_col(f: SourceFile, offset: u32) -> (u32, u32) {
     let n = f.text.len()
-    let off = if offset.to_u64() > n { n.to_u32() } else { offset }
-    let idx = line_index(f.line_starts, off)
-    let start = f.line_starts[idx]
-    ((idx + 1).to_u32(), off - start + 1)
+    let raw = if offset.to_u64() > n { n } else { offset.to_u64() }
+    let off = f.text.floor_char_boundary(raw)
+    let idx = line_index(f.line_starts, off.to_u32())
+    let start = f.line_starts[idx].to_u64()
+    ((idx + 1).to_u32(), (code_point_count(f.text, start, off) + 1).to_u32())
+}
+
+/// 1-based `(start_line, start_col, end_line, end_col)` for `span`.
+///
+/// `end_col` is exclusive, matching SARIF 2.1.0. Zero-length and EOF spans
+/// stay at a valid region: lines and columns are at least 1, and on the same
+/// line `end_col` is never less than `start_col`.
+pub fn SourceFile.span_region(f: SourceFile, span: Span) -> (u32, u32, u32, u32) {
+    let n = f.text.len()
+    let start_raw = if span.start.to_u64() > n { n } else { span.start.to_u64() }
+    let end_raw = start_raw + span.len.to_u64()
+    let end_clamped = if end_raw > n { n } else { end_raw }
+    let (start_line, start_col) = f.line_col(start_raw.to_u32())
+    let (end_line, end_col) = f.line_col(end_clamped.to_u32())
+    let sl = if start_line < 1 { 1 } else { start_line }
+    let sc = if start_col < 1 { 1 } else { start_col }
+    let el = if end_line < sl { sl } else { end_line }
+    let safe_ec = if end_col < 1 { 1 } else { end_col }
+    let ec = if el == sl && safe_ec < sc { sc } else { safe_ec }
+    (sl, sc, el, ec)
 }
 
 priv fn line_starts_of(text: str) -> Vec<u32> {
@@ -54,4 +77,16 @@ priv fn line_index(starts: Vec<u32>, offset: u32) -> u64 {
         }
     }
     lo
+}
+
+/// Count UTF-8 code points in `[start, end)`. Offsets are floored to char boundaries.
+priv fn code_point_count(text: str, start: u64, end: u64) -> u64 {
+    let a = text.floor_char_boundary(start)
+    let b = text.floor_char_boundary(end)
+    if b <= a { return 0 }
+    let n: u64 = 0
+    for _c in text[a..b].chars() {
+        n += 1
+    }
+    n
 }

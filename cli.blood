@@ -70,6 +70,7 @@ pub fn usage_text() -> str {
     Options:
       --dialect <postgres|sqlite|snowflake|bigquery>
       --format  <text|tty|diff|json|sarif>
+                  sarif writes one SARIF 2.1.0 document for all inputs
       --config  <path>
       --check   exit 1 if files would change or have lint findings
       --diff    print a unified diff and exit 1 if files would change
@@ -165,11 +166,8 @@ priv fn format_inputs(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } f
     if (opts.check || want_diff) && any_changed { 1 } else { 0 }
 }
 
-/// Lint each operand with the rule engine, optional `--fix`, and text/JSON output.
-priv fn lint_inputs(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { CliError, ConfigError, std.sys.IoError, std.Malformed } {
-    if opts.format is .Some(.Sarif) {
-        fail CliError { message: "SARIF 2.1.0 output arrives in PR 6" }
-    }
+/// Lint each operand with the rule engine, optional `--fix`, and text/JSON/SARIF output.
+priv fn lint_inputs(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { ConfigError, std.sys.IoError, std.Malformed } {
     let cfg = load_config(opts.config)?
     let dialect = opts.dialect ?? (cfg.dialect ?? .Postgres)
     let format = opts.format ?? .Text
@@ -177,7 +175,8 @@ priv fn lint_inputs(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } fai
     if paths.is_empty() { paths.push("-") }
     let any = false
     let json_parts: Vec<str> = []
-    let json_stderr = false
+    let sarif_files: Vec<SarifFile> = []
+    let machine_stderr = false
     for path in paths {
         let stdin = path == "-"
         let text = if stdin { read_stdin()? } else { std.sys.Fs.read_text(path)? }
@@ -195,7 +194,10 @@ priv fn lint_inputs(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } fai
         let label = if stdin { "-" } else { path.clone() }
         if format is .Json {
             json_parts.push(format_diagnostics_json(label, report_src, result.diagnostics))
-            if opts.fix && stdin { json_stderr = true }
+            if opts.fix && stdin { machine_stderr = true }
+        } else if format is .Sarif {
+            sarif_files.push(SarifFile { path: label, src: report_src, diagnostics: result.diagnostics })
+            if opts.fix && stdin { machine_stderr = true }
         } else {
             let rendered = format_diagnostics_text(label, report_src, result.diagnostics)
             if !rendered.is_empty() {
@@ -209,10 +211,17 @@ priv fn lint_inputs(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } fai
     }
     if format is .Json {
         let json = merge_diagnostics_json(json_parts)
-        if json_stderr {
+        if machine_stderr {
             std.sys.Stdio.eprintln(json)
         } else {
             std.sys.Stdio.write_out("$json\n")?
+        }
+    } else if format is .Sarif {
+        let sarif = format_sarif(sarif_files)
+        if machine_stderr {
+            std.sys.Stdio.eprintln(sarif)
+        } else {
+            std.sys.Stdio.write_out("$sarif\n")?
         }
     }
     if any { 1 } else { 0 }
