@@ -1,0 +1,33 @@
+namespace bsql
+
+test "Dialect.from_str accepts canonical names" {
+    assert Dialect.from_str("postgres") == .Some(.Postgres)
+    assert Dialect.from_str("sqlite") == .Some(.Sqlite)
+    assert Dialect.from_str("snowflake") == .Some(.Snowflake)
+    assert Dialect.from_str("bigquery") == .Some(.BigQuery)
+}
+
+test "Dialect.from_str is case-insensitive" {
+    assert Dialect.from_str("Postgres") == .Some(.Postgres)
+    assert Dialect.from_str("SQLITE") == .Some(.Sqlite)
+    assert Dialect.from_str("SnowFlake") == .Some(.Snowflake)
+    assert Dialect.from_str("BigQuery") == .Some(.BigQuery)
+}
+
+test "Dialect.from_str rejects unknown names" {
+    assert Dialect.from_str("") == .None
+    assert Dialect.from_str("mysql") == .None
+    assert Dialect.from_str("postgresql") == .None
+    assert Dialect.from_str("postgres ") == .None
+}
+
+test "Dialect.as_str round-trips" {
+    assert Dialect.as_str(.Postgres) == "postgres"
+    assert Dialect.as_str(.Sqlite) == "sqlite"
+    assert Dialect.as_str(.Snowflake) == "snowflake"
+    assert Dialect.as_str(.BigQuery) == "bigquery"
+    assert Dialect.from_str(Dialect.as_str(.Postgres)) == .Some(.Postgres)
+    assert Dialect.from_str(Dialect.as_str(.Sqlite)) == .Some(.Sqlite)
+    assert Dialect.from_str(Dialect.as_str(.Snowflake)) == .Some(.Snowflake)
+    assert Dialect.from_str(Dialect.as_str(.BigQuery)) == .Some(.BigQuery)
+}

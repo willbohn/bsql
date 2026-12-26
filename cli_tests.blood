@@ -1,0 +1,129 @@
+namespace bsql
+
+priv fn parse_ok(args: Vec<str>) -> Command {
+    parse_args(args) catch { CliError { message } => {
+        assert false
+        .Help
+    } }
+}
+
+priv fn parse_err(args: Vec<str>) -> str {
+    match try parse_args(args) {
+        .Ok(_) => {
+            assert false
+            ""
+        },
+        .Err(e) => e.message.clone(),
+    }
+}
+
+test "no args is help" {
+    assert parse_ok([]) is .Help
+}
+
+test "help and version flags" {
+    assert parse_ok(["--help"]) is .Help
+    assert parse_ok(["-h"]) is .Help
+    assert parse_ok(["lint", "--help"]) is .Help
+    assert parse_ok(["fmt", "-h", "a.sql"]) is .Help
+    assert parse_ok(["--version"]) is .Version
+    assert parse_ok(["-V"]) is .Version
+    assert parse_ok(["lint", "--version"]) is .Version
+}
+
+test "lint and fmt parse flags and paths" {
+    match parse_ok(["lint", "--dialect", "Postgres", "--format", "SARIF", "--check", "a.sql", "b.sql"]) {
+        .Lint { opts } => {
+            assert opts.dialect == .Some(.Postgres)
+            assert opts.format == .Some(.Sarif)
+            assert opts.check
+            assert !opts.fix
+            assert opts.paths.len() == 2
+            assert opts.paths[0] == "a.sql"
+            assert opts.paths[1] == "b.sql"
+        },
+        _ => assert false,
+    }
+
+    match parse_ok(["fmt", "--dialect=sqlite", "--format=diff", "--fix", "q.sql"]) {
+        .Fmt { opts } => {
+            assert opts.dialect == .Some(.Sqlite)
+            assert opts.format == .Some(.Diff)
+            assert opts.fix
+            assert !opts.check
+            assert opts.paths.len() == 1
+            assert opts.paths[0] == "q.sql"
+        },
+        _ => assert false,
+    }
+}
+
+test "double dash keeps flag-like paths" {
+    match parse_ok(["lint", "--", "--help", "-x"]) {
+        .Lint { opts } => {
+            assert opts.paths.len() == 2
+            assert opts.paths[0] == "--help"
+            assert opts.paths[1] == "-x"
+        },
+        _ => assert false,
+    }
+}
+
+test "unknown flag fails" {
+    assert parse_err(["--bogus"]).contains("unknown flag")
+    assert parse_err(["lint", "--nope"]).contains("unknown flag")
+}
+
+test "unknown subcommand fails" {
+    assert parse_err(["check"]).contains("unknown subcommand")
+}
+
+test "missing flag values fail" {
+    assert parse_err(["lint", "--dialect"]).contains("missing value")
+    assert parse_err(["fmt", "--format"]).contains("missing value")
+    assert parse_err(["lint", "--dialect", "--check"]).contains("missing value")
+}
+
+test "invalid dialect and format fail" {
+    assert parse_err(["lint", "--dialect", "mysql"]).contains("invalid dialect")
+    assert parse_err(["fmt", "--format", "xml"]).contains("invalid format")
+}
+
+test "run exit codes and output" {
+    provide { std.sys.Stdio.Capture } {
+        assert run(["--version"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "bsql 0.1.0-dev\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["--help"]) == 0
+        let help = std.sys.Stdio.Capture.stdout_text()?
+        assert help.contains("bsql lint")
+        assert help.contains("bsql fmt")
+        assert help.contains("--dialect")
+        assert help.contains("--format")
+        assert help.contains("--check")
+        assert help.contains("--fix")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run([]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("--dialect")
+
+        assert run(["lint", "--dialect", "bigquery", "schema.sql"]) == 0
+        assert run(["fmt", "--check", "--format", "json"]) == 0
+
+        assert run(["--bogus"]) == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown flag")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["lint", "--dialect"]) == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("missing value")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["fmt", "--format", "xml"]) == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid format")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["nope"]) == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown subcommand")
+    }
+}

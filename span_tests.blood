@@ -1,0 +1,22 @@
+namespace bsql
+
+test "Span stores start and length" {
+    let s = Span { start: 4, len: 7 }
+    assert s.start == 4
+    assert s.len == 7
+    assert s.start + s.len == 11
+}
+
+test "Span copies by value" {
+    let a = Span { start: 0, len: 0 }
+    let b = a
+    assert a == b
+    assert a.start == 0
+    assert b.len == 0
+}
+
+test "empty Span at origin" {
+    let s = Span { start: 0, len: 0 }
+    assert s.start == 0
+    assert s.len == 0
+}
