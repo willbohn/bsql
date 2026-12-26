@@ -117,6 +117,20 @@ test "sqlite quotes blobs and params" {
     assert ks[7] == .Param
 }
 
+test "sqlite bracket identifiers end at the first closing bracket" {
+    let src = "SELECT [a]], 1 FROM t"
+    assert_clean(src, .Sqlite)
+    let ks = nontrivia_kinds(src, .Sqlite)
+    let texts = nontrivia_texts(src, .Sqlite)
+    assert ks[1] == .QuotedIdent
+    assert texts[1] == "[a]"
+    assert ks[2] == .RBracket
+    assert texts[2] == "]"
+    assert ks[3] == .Comma
+    assert ks[4] == .NumberLiteral
+    assert texts[4] == "1"
+}
+
 test "snowflake strings dollar quotes variant path and params" {
     assert_clean("SELECT \"ID\", 'O\\'Reilly', 'it''s', $$$$body$$$$, v:field, v:\"k\", ? , :1 FROM t", .Snowflake)
     let ks = nontrivia_kinds("v:field ? :1 ::int => x", .Snowflake)
@@ -124,6 +138,16 @@ test "snowflake strings dollar quotes variant path and params" {
     assert ks.contains(.Param)
     assert ks.contains(.ColonColon)
     assert ks.contains(.FatArrow)
+}
+
+test "snowflake dollar quotes are untagged only" {
+    assert_clean("SELECT $$$$body$$$$ FROM t", .Snowflake)
+    let tagged = "SELECT $$tag$$hi$$tag$$ FROM t"
+    assert_lossless(tagged, .Snowflake)
+    let texts = nontrivia_texts(tagged, .Snowflake)
+    assert texts[1] != "$$tag$$hi$$tag$$"
+    let pg = nontrivia_texts(tagged, .Postgres)
+    assert pg[1] == "$$tag$$hi$$tag$$"
 }
 
 test "bigquery backticks strings prefixes triples hash comments and params" {
@@ -141,6 +165,32 @@ test "bigquery backticks strings prefixes triples hash comments and params" {
     assert ks[4] == .Param
     let comments = kinds_of("# hi\nSELECT 1", .BigQuery)
     assert comments[0] == .LineComment
+}
+
+test "bigquery backtick identifiers use backslash escapes" {
+    let src = "SELECT `a\\`b` FROM t"
+    assert_clean(src, .BigQuery)
+    let ks = nontrivia_kinds(src, .BigQuery)
+    let texts = nontrivia_texts(src, .BigQuery)
+    assert ks[1] == .QuotedIdent
+    assert texts[1] == "`a\\`b`"
+    assert ks[2] == .Word
+    assert texts[2] == "FROM"
+}
+
+test "bigquery doubled quotes close a string and start the next" {
+    let src = "SELECT 'it''s', \"a\"\"b\" FROM t"
+    assert_lossless(src, .BigQuery)
+    let ks = nontrivia_kinds(src, .BigQuery)
+    let texts = nontrivia_texts(src, .BigQuery)
+    assert ks[1] == .StringLiteral
+    assert texts[1] == "'it'"
+    assert ks[2] == .StringLiteral
+    assert texts[2] == "'s'"
+    assert ks[4] == .StringLiteral
+    assert texts[4] == "\"a\""
+    assert ks[5] == .StringLiteral
+    assert texts[5] == "\"b\""
 }
 
 test "numbers ints decimals scientific and hex" {
@@ -211,6 +261,32 @@ test "dbt jinja expressions statements comments and quotes" {
     assert ks[2] == .JinjaComment
     let texts = nontrivia_texts("{{ ref('a}}b') }}", .Sqlite)
     assert texts[0] == "{{ ref('a}}b') }}"
+}
+
+test "jinja inside sql strings and comments stays inside the enclosing token" {
+    let in_string = "SELECT '{{ var(\"start_date\") }}'"
+    assert_clean(in_string, .Postgres)
+    let string_kinds = nontrivia_kinds(in_string, .Postgres)
+    let string_texts = nontrivia_texts(in_string, .Postgres)
+    assert string_kinds[1] == .StringLiteral
+    assert string_texts[1] == "'{{ var(\"start_date\") }}'"
+    assert !string_kinds.contains(.JinjaExpr)
+
+    let in_line = "-- {{ ref('x') }}\nSELECT 1"
+    assert_clean(in_line, .Postgres)
+    let line_kinds = kinds_of(in_line, .Postgres)
+    assert line_kinds[0] == .LineComment
+    assert texts_of(in_line, .Postgres)[0] == "-- {{ ref('x') }}"
+    assert !line_kinds.contains(.JinjaExpr)
+
+    let in_block = "/* {{ ref('x') }} */ SELECT 1"
+    assert_clean(in_block, .Postgres)
+    let block_kinds = nontrivia_kinds(in_block, .Postgres)
+    assert block_kinds[0] == .Word
+    let all_block = kinds_of(in_block, .Postgres)
+    assert all_block[0] == .BlockComment
+    assert texts_of(in_block, .Postgres)[0] == "/* {{ ref('x') }} */"
+    assert !all_block.contains(.JinjaExpr)
 }
 
 test "unterminated string comment and jinja never trap" {
@@ -307,6 +383,25 @@ test "fixture files lex cleanly and round-trip" {
             let src = std.sys.Fs.read_text(path)?
             assert_clean(src, dialect)
         }
+        let dbt = std.sys.Fs.read_text("tests/fixtures/dbt_jinja.sql")?
+        let r = lex(dbt, .Postgres)
+        let found_string = false
+        let found_comment = false
+        for t in r.tokens {
+            let text = token_text(dbt, t)
+            if t.kind is .StringLiteral && text.contains("{{ var(") {
+                assert text == "'{{ var(\"start_date\") }}'"
+                found_string = true
+            }
+            if t.kind is .LineComment && text.contains("{{ ref(") {
+                found_comment = true
+            }
+            if t.kind is .JinjaExpr {
+                assert !text.starts_with("'")
+            }
+        }
+        assert found_string
+        assert found_comment
     }
 }
 
@@ -319,19 +414,47 @@ test "randomized lossless round-trip across dialects" (seed: u64) {
         "café", "€", "@>", "?|", "E'a\\n'", "r'raw'",
         "'unterminated", "/* open", "{{ open", "\u{7}",
     ]
-    let src = ""
-    let i: u64 = 0
-    while i < 24 {
-        let idx = (seed * 17 + i * 31 + 5) % pieces.len()
-        src.push(pieces[idx])
-        i += 1
+    let trial: u64 = 0
+    while trial < 64 {
+        let src = ""
+        let i: u64 = 0
+        while i < 24 {
+            let idx = (seed * 17 + trial * 13 + i * 31 + 5) % pieces.len()
+            src.push(pieces[idx])
+            i += 1
+        }
+        let d = dialect_at(seed + trial)
+        assert_lossless(src, d)
+        assert_lossless(src, .Postgres)
+        assert_lossless(src, .Sqlite)
+        assert_lossless(src, .Snowflake)
+        assert_lossless(src, .BigQuery)
+        trial += 1
     }
-    let d = dialect_at(seed)
-    assert_lossless(src, d)
-    assert_lossless(src, .Postgres)
-    assert_lossless(src, .Sqlite)
-    assert_lossless(src, .Snowflake)
-    assert_lossless(src, .BigQuery)
+}
+
+test "randomized lossless round-trip covers 64 generated inputs" {
+    let pieces = [
+        "SELECT", " FROM ", " WHERE ", "\n", "  ", "\r\n",
+        "'it''s'", "\"id\"", "`t`", "[c]", "$$$$x$$$$", "$1", "?",
+        "{{ ref('a}}b') }}", "{%- if x -%}", "{# c #}",
+        "-- c\n", "/* b */", "->>", "::", "1e-5", "0xFF",
+        "café", "€", "@>", "?|", "E'a\\n'", "r'raw'",
+        "'unterminated", "/* open", "{{ open", "\u{7}",
+        "[a]], 1", "`a\\`b`", "'it''s'", "$$tag$$hi$$tag$$",
+    ]
+    let trial: u64 = 0
+    while trial < 64 {
+        let src = ""
+        let i: u64 = 0
+        while i < 16 {
+            let idx = (trial * 19 + i * 7 + 3) % pieces.len()
+            src.push(pieces[idx])
+            i += 1
+        }
+        assert_lossless(src, dialect_at(trial))
+        trial += 1
+    }
 }
 
 test "edge-case inputs never trap" {

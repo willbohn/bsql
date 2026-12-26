@@ -119,13 +119,13 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
 /// Load each operand and run the lossless lexer. Parser and formatter land later.
 priv fn lex_inputs(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let dialect = opts.dialect ?? .Postgres
-    if dialect.as_str().is_empty() { return 1 }
+    let dialect_name = dialect.as_str()
     if opts.paths.is_empty() {
-        return lex_one("-", read_stdin()?, dialect)
+        return lex_one("-", read_stdin()?, dialect, dialect_name)
     }
     for path in opts.paths {
         let text = if path == "-" { read_stdin()? } else { std.sys.Fs.read_text(path)? }
-        let status = lex_one(path, text, dialect)
+        let status = lex_one(path, text, dialect, dialect_name)
         if status != 0 { return status }
     }
     0
@@ -136,8 +136,9 @@ priv fn read_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std
 }
 
 /// Lex `text` and confirm the token stream reconstructs the source.
-priv fn lex_one(path: str, text: str, dialect: Dialect) -> u8 {
+priv fn lex_one(path: str, text: str, dialect: Dialect, dialect_name: str) -> u8 {
     let src = SourceFile.new(path, text)
+    if dialect_name.is_empty() { return 2 }
     let result = lex(src.text, dialect)
     let covered: u64 = 0
     for t in result.tokens {

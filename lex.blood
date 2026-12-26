@@ -1,6 +1,11 @@
 namespace bsql
 
 /// Lex `src` for `dialect`. Never traps: bad input becomes error tokens plus diagnostics.
+///
+/// Jinja tags inside SQL string literals and SQL comments stay inside the enclosing
+/// `StringLiteral`, `LineComment`, or `BlockComment` token. The v0.1 SQL parser therefore
+/// still sees a valid SQL string or comment, and the formatter can preserve that text
+/// verbatim. Top-level `{{ }}` / `{% %}` / `{# #}` tags remain separate Jinja tokens.
 pub fn lex(src: str, dialect: Dialect) -> LexResult {
     let tokens: Vec<Token> = []
     let diagnostics: Vec<LexDiagnostic> = []
@@ -194,8 +199,11 @@ priv fn scan_token(src: str, dialect: Dialect, start: u64) -> Token {
         }
         return scan_quoted(src, dialect, start, '"', .QuotedIdent, false)
     }
-    if b == '`' && (dialect is .Sqlite || dialect is .BigQuery) {
+    if b == '`' && dialect is .Sqlite {
         return scan_quoted(src, dialect, start, '`', .QuotedIdent, false)
+    }
+    if b == '`' && dialect is .BigQuery {
+        return scan_quoted(src, dialect, start, '`', .QuotedIdent, true)
     }
     if b == '[' && dialect is .Sqlite {
         return scan_bracket_ident(src, start)
@@ -293,14 +301,14 @@ priv fn scan_prefixed_string(src: str, dialect: Dialect, start: u64) -> Option<T
     if dialect is .Postgres {
         let b = at(src, start)
         if (b == 'E' || b == 'e') && at(src, start + 1) == '\'' {
-            return .Some(scan_quoted_from(src, start, start + 1, '\'', .StringLiteral, true))
+            return .Some(scan_quoted_from(src, start, start + 1, '\'', .StringLiteral, true, true))
         }
         return .None
     }
     if dialect is .Sqlite {
         let b = at(src, start)
         if (b == 'X' || b == 'x') && at(src, start + 1) == '\'' {
-            return .Some(scan_quoted_from(src, start, start + 1, '\'', .StringLiteral, false))
+            return .Some(scan_quoted_from(src, start, start + 1, '\'', .StringLiteral, false, true))
         }
         return .None
     }
@@ -341,7 +349,7 @@ priv fn scan_bq_prefixed(src: str, start: u64) -> Option<Token> {
     if i + 2 < n && at(src, i + 1) == q && at(src, i + 2) == q {
         return .Some(scan_triple_from(src, start, i, q, raw))
     }
-    .Some(scan_quoted_from(src, start, i, q, .StringLiteral, !raw))
+    .Some(scan_quoted_from(src, start, i, q, .StringLiteral, !raw, false))
 }
 
 priv fn ascii_lower(b: u8) -> u8 {
@@ -355,10 +363,11 @@ priv fn scan_quoted(src: str, dialect: Dialect, start: u64, quote: u8, kind: Tok
             return scan_triple_from(src, start, start, quote, false)
         }
     }
-    scan_quoted_from(src, start, start, quote, kind, backslash)
+    let doubled = !(dialect is .BigQuery)
+    scan_quoted_from(src, start, start, quote, kind, backslash, doubled)
 }
 
-priv fn scan_quoted_from(src: str, start: u64, quote_at: u64, quote: u8, kind: TokenKind, backslash: bool) -> Token {
+priv fn scan_quoted_from(src: str, start: u64, quote_at: u64, quote: u8, kind: TokenKind, backslash: bool, doubled: bool) -> Token {
     let n = src.len()
     let i = quote_at + 1
     while i < n {
@@ -367,7 +376,7 @@ priv fn scan_quoted_from(src: str, start: u64, quote_at: u64, quote: u8, kind: T
             i += 1
             i += utf8_width(src, i)
         } else if b == quote {
-            if at(src, i + 1) == quote {
+            if doubled && at(src, i + 1) == quote {
                 i += 2
             } else {
                 return tok(kind, start, i + 1)
@@ -401,14 +410,9 @@ priv fn scan_bracket_ident(src: str, start: u64) -> Token {
     let i = start + 1
     while i < n {
         if at(src, i) == ']' {
-            if at(src, i + 1) == ']' {
-                i += 2
-            } else {
-                return tok(.QuotedIdent, start, i + 1)
-            }
-        } else {
-            i += utf8_width(src, i)
+            return tok(.QuotedIdent, start, i + 1)
         }
+        i += utf8_width(src, i)
     }
     tok(.UnterminatedString, start, n)
 }
@@ -423,10 +427,13 @@ priv fn scan_dollar(src: str, dialect: Dialect, start: u64) -> Token {
     if dialect is .Sqlite && is_ident_start(at(src, start + 1)) {
         return scan_named_param(src, start)
     }
-    if dialect is .Postgres || dialect is .Snowflake {
+    if dialect is .Postgres {
         if scan_dollar_quote(src, start) is .Some(dq) {
             return dq
         }
+    }
+    if dialect is .Snowflake && at(src, start + 1) == '$' {
+        return finish_dollar_quote(src, start, start, 2)
     }
     tok(.Unknown, start, start + 1)
 }

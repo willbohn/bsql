@@ -16,4 +16,5 @@ WHERE e.updated_at > (SELECT MAX(updated_at) FROM {{ this }})
 {%- endif %}
 
 {# quotes inside jinja must not close early: {{ ref('a}}b') }} #}
+-- {{ ref('x') }} stays inside this SQL line comment
 SELECT {{ ref('dim_users') }} AS users_ref;
