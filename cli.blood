@@ -113,8 +113,14 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
             std.sys.Stdio.eprintln("bsql: $message")
             2
         },
-        std.sys.IoError { .. } => 2,
-        std.Malformed { .. } => 2,
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("bsql: $path")
+            2
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("bsql: invalid UTF-8 input")
+            2
+        },
     }
 }
 

@@ -144,6 +144,84 @@ test "leading comments stay attached" {
     assert_idempotent("-- lead\nselect 1", .Postgres)
 }
 
+priv fn assert_valid_unified_diff(diff: str) {
+    assert !diff.is_empty()
+    let lines = std.text.lines(diff)
+    assert lines.len() >= 3
+    assert lines[0].starts_with("--- ")
+    assert lines[1].starts_with("+++ ")
+    for line in lines {
+        let ok = line.starts_with("--- ") || line.starts_with("+++ ") || line.starts_with("@@ ") || line.starts_with(" ") || line.starts_with("-") || line.starts_with("+") || line == "\\ No newline at end of file"
+        assert ok
+    }
+}
+
+test "multiline literals keep interior trailing spaces" {
+    let s = fmt_default("SELECT 'a  \nb'", .Postgres)
+    assert s.output.contains("'a  \nb'")
+    assert_idempotent("SELECT 'a  \nb'", .Postgres)
+
+    let dollar = fmt_default("SELECT $$$$\na  \nb\n$$$$", .Postgres)
+    assert dollar.output.contains("$$$$\na  \nb\n$$$$")
+    assert_idempotent("SELECT $$$$\na  \nb\n$$$$", .Postgres)
+
+    let tagged = fmt_default("SELECT $$tag$$\nx  \ny\n$$tag$$", .Postgres)
+    assert tagged.output.contains("$$tag$$\nx  \ny\n$$tag$$")
+    assert_idempotent("SELECT $$tag$$\nx  \ny\n$$tag$$", .Postgres)
+
+    let bq = fmt_default("SELECT '''a  \nb'''", .BigQuery)
+    assert bq.output.contains("'''a  \nb'''")
+    assert_idempotent("SELECT '''a  \nb'''", .BigQuery)
+
+    let comment = fmt_default("SELECT /* keep  \n  inner  */ 1", .Postgres)
+    assert comment.output.contains("/* keep  \n  inner  */")
+    assert_idempotent("SELECT /* keep  \n  inner  */ 1", .Postgres)
+
+    let jinja = fmt_default("SELECT {{ x  \n  y }}", .Postgres)
+    assert jinja.output.contains("{{ x  \n  y }}")
+    assert_idempotent("SELECT {{ x  \n  y }}", .Postgres)
+}
+
+test "unified diff handles missing newline and CRLF" {
+    let missing = fmt_default("SELECT 1;\nSELECT 2;", .Postgres)
+    let d1 = unified_diff("q.sql", "SELECT 1;\nSELECT 2;", missing.output)
+    assert_valid_unified_diff(d1)
+    assert d1.contains("\\ No newline at end of file")
+
+    let crlf_src = "select 1;\r\n"
+    let crlf = fmt_default(crlf_src, .Postgres)
+    let d2 = unified_diff("q.sql", crlf_src, crlf.output)
+    assert_valid_unified_diff(d2)
+}
+
+test "comment-only and CRLF inputs format cleanly" {
+    let comments = fmt_default("-- only comment\n/* block */\n", .Postgres)
+    assert comments.output.contains("-- only comment")
+    assert comments.output.contains("/* block */")
+    assert_idempotent("-- only comment\n/* block */\n", .Postgres)
+
+    let crlf = fmt_default("select 1;\r\nselect 2;\r\n", .Sqlite)
+    assert crlf.output.contains("SELECT 1;")
+    assert crlf.output.contains("SELECT 2;")
+    assert !crlf.output.contains("\r")
+    assert_idempotent("select 1;\r\nselect 2;\r\n", .Sqlite)
+}
+
+test "cte column list uses AS query parens" {
+    let r = fmt_default("with src (n) as (select 1 as n) select * from src", .Postgres)
+    assert r.output.contains("WITH src (n) AS (")
+    assert r.output.contains("SELECT 1 AS n")
+    assert_idempotent("with src (n) as (select 1 as n) select * from src", .Postgres)
+}
+
+test "star except stays recognized across comments" {
+    let r = fmt_default("select * except /*c*/ (a) from t", .BigQuery)
+    assert r.output.contains("* EXCEPT /*c*/ (a)") || r.output.contains("* EXCEPT")
+    assert r.output.contains("(a)")
+    assert !r.output.contains("\nEXCEPT")
+    assert_idempotent("select * except /*c*/ (a) from t", .BigQuery)
+}
+
 test "fixtures format idempotently across dialects" {
     provide { std.sys.SystemFs } {
         let files = [

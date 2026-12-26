@@ -160,6 +160,10 @@ test "run exit codes and output" {
         assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown flag")
 
         std.sys.Stdio.Capture.clear_stderr()
+        assert run(["fmt", "definitely-missing-bsql-file.sql"]) == 2
+        assert !std.sys.Stdio.Capture.stderr_text()?.is_empty()
+
+        std.sys.Stdio.Capture.clear_stderr()
         assert run(["lint", "--dialect"]) == 2
         assert std.sys.Stdio.Capture.stderr_text()?.contains("missing value")
 
