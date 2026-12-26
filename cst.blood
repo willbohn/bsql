@@ -101,7 +101,7 @@ pub fn Cst.reconstruct(cst: Cst, src: str) -> str {
 /// Pre-order leaf `Token` indices under `cst.root`.
 pub fn Cst.leaf_token_indices(cst: Cst) -> Vec<u32> {
     let out: Vec<u32> = []
-    walk_leaves(cst, cst.root, mut out, 0)
+    walk_leaves(cst, cst.root, mut out)
     out
 }
 
@@ -122,19 +122,39 @@ pub fn Cst.count_kind(cst: Cst, kind: NodeKind) -> u64 {
     n
 }
 
-priv fn walk_leaves(cst: Cst, idx: u32, mut out: Vec<u32>, depth: u64) {
-    if depth > 512 { return }
-    if cst.nodes.get_cloned(idx.to_u64()) is .Some(node) {
-        let i: u32 = 0
-        while i < node.child_len {
-            let at = node.child_start.to_u64() + i.to_u64()
-            if cst.children.get_cloned(at) is .Some(child) {
-                match child {
-                    .Token(t) => out.push(t),
-                    .Node(n) => walk_leaves(cst, n, mut out, depth + 1),
+priv fn walk_leaves(cst: Cst, root: u32, mut out: Vec<u32>) {
+    let nodes: Vec<u32> = []
+    let child_i: Vec<u32> = []
+    nodes.push(root)
+    child_i.push(0)
+    let guard: u64 = 0
+    let limit = cst.children.len() + cst.nodes.len() + 1
+    while !nodes.is_empty() && guard < limit * 4 + 8 {
+        let top = nodes.len() - 1
+        let nidx = if nodes.get_cloned(top) is .Some(v) { v } else { 0 }
+        let i = if child_i.get_cloned(top) is .Some(v) { v } else { 0 }
+        if cst.nodes.get_cloned(nidx.to_u64()) is .Some(node) {
+            if i >= node.child_len {
+                let _ = nodes.pop() ?? 0
+                let _ = child_i.pop() ?? 0
+            } else {
+                let _ = child_i.pop() ?? 0
+                child_i.push(i + 1)
+                let at = node.child_start.to_u64() + i.to_u64()
+                if cst.children.get_cloned(at) is .Some(child) {
+                    match child {
+                        .Token(t) => out.push(t),
+                        .Node(n) => {
+                            nodes.push(n)
+                            child_i.push(0)
+                        },
+                    }
                 }
             }
-            i += 1
+        } else {
+            let _ = nodes.pop() ?? 0
+            let _ = child_i.pop() ?? 0
         }
+        guard += 1
     }
 }

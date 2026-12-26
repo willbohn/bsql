@@ -141,10 +141,12 @@ priv fn Parser.parse_after_with(mut p: Parser) {
 }
 
 priv fn Parser.parse_query_expr(mut p: Parser) {
+    if !p.enter_or_recover_stmt() { return }
     p.parse_select_stmt()
     while p.at_set_op() {
         p.wrap_set_op()
     }
+    p.leave()
 }
 
 priv fn Parser.wrap_set_op(mut p: Parser) {
@@ -192,6 +194,7 @@ priv fn Parser.parse_cte(mut p: Parser) {
 }
 
 priv fn Parser.parse_query_or_jinja(mut p: Parser) {
+    if !p.enter_or_recover_stmt() { return }
     p.eat_between_jinja()
     if p.at_kw("WITH") {
         p.parse_with_clause()
@@ -203,15 +206,18 @@ priv fn Parser.parse_query_or_jinja(mut p: Parser) {
     } else {
         p.recover_stmt("expected query")
     }
+    p.leave()
 }
 
 priv fn Parser.parse_select_stmt(mut p: Parser) {
+    if !p.enter_or_recover_stmt() { return }
     if p.at_kind(.LParen) {
         p.start(.SubqueryExpr)
         p.bump()
         p.parse_query_or_jinja()
         if p.at_kind(.RParen) { p.bump() } else { p.diag_here("expected ')' after subquery") }
         let _ = p.finish()
+        p.leave()
         return
     }
     p.start(.SelectStmt)
@@ -219,6 +225,7 @@ priv fn Parser.parse_select_stmt(mut p: Parser) {
         p.bump()
         p.parse_table_ref()
         let _ = p.finish()
+        p.leave()
         return
     }
     if p.at_kw("SELECT") {
@@ -228,10 +235,12 @@ priv fn Parser.parse_select_stmt(mut p: Parser) {
     } else {
         p.recover_stmt("expected SELECT")
         let _ = p.finish()
+        p.leave()
         return
     }
     p.parse_select_tail()
     let _ = p.finish()
+    p.leave()
 }
 
 priv fn Parser.parse_select_clause(mut p: Parser) {
@@ -318,6 +327,7 @@ priv fn Parser.parse_from_clause(mut p: Parser) {
 }
 
 priv fn Parser.parse_table_ref(mut p: Parser) {
+    if !p.enter_or_recover_one() { return }
     p.start(.TableRef)
     p.eat_between_jinja()
     if p.at_kw("LATERAL") { p.bump() }
@@ -340,6 +350,7 @@ priv fn Parser.parse_table_ref(mut p: Parser) {
     }
     p.parse_optional_alias()
     let _ = p.finish()
+    p.leave()
 }
 
 priv fn Parser.parse_join(mut p: Parser) {
@@ -721,8 +732,9 @@ priv fn Parser.parse_prefix(mut p: Parser) {
     }
     if p.at_kw("NOT") || p.at_kind(.Plus) || p.at_kind(.Minus) || p.at_kind(.Tilde) || p.at_kind(.Bang) {
         p.start(.UnaryExpr)
+        let not_bp: u64 = if p.at_kw("NOT") { 30 } else { 80 }
         p.bump()
-        p.parse_expr(80)
+        p.parse_expr(not_bp)
         let _ = p.finish()
         return
     }
@@ -794,12 +806,14 @@ priv fn Parser.parse_prefix(mut p: Parser) {
 }
 
 priv fn Parser.parse_paren_or_subquery(mut p: Parser) {
+    if !p.enter_or_recover_one() { return }
     if p.kw_after_lparen_is_query() {
         p.start(.SubqueryExpr)
         p.bump()
         p.parse_query_or_jinja()
         if p.at_kind(.RParen) { p.bump() } else { p.diag_here("expected ')' after subquery") }
         let _ = p.finish()
+        p.leave()
         return
     }
     p.start(.ParenExpr)
@@ -813,6 +827,7 @@ priv fn Parser.parse_paren_or_subquery(mut p: Parser) {
     }
     if p.at_kind(.RParen) { p.bump() } else { p.diag_here("expected ')'") }
     let _ = p.finish()
+    p.leave()
 }
 
 priv fn Parser.parse_case(mut p: Parser) {
@@ -932,7 +947,7 @@ priv fn Parser.parse_postfix(mut p: Parser) {
         let _ = p.finish()
         return
     }
-    if p.at_kind(.Colon) && (p.dialect is .Snowflake || p.dialect is .Postgres) {
+    if p.at_kind(.Colon) && p.dialect is .Snowflake {
         let left = p.detach_last()
         p.start(.PathExpr)
         if left is .Some(ch) { p.kids.push(ch) }
@@ -1108,6 +1123,7 @@ priv fn Parser.parse_type_field(mut p: Parser) {
 }
 
 priv fn Parser.parse_type_name(mut p: Parser) {
+    if !p.enter_or_recover_one() { return }
     p.start(.TypeName)
     if p.at_kw("STRUCT") || p.at_kw("ARRAY") {
         p.bump()
@@ -1145,6 +1161,7 @@ priv fn Parser.parse_type_name(mut p: Parser) {
         p.recover_one("expected type name")
     }
     let _ = p.finish()
+    p.leave()
 }
 
 priv fn Parser.parse_star_expr(mut p: Parser) {
@@ -1158,11 +1175,11 @@ priv fn Parser.parse_star_expr(mut p: Parser) {
     } else if p.at_kind(.Star) {
         p.bump()
     }
-    if p.at_kw("EXCEPT") || p.at_kw("EXCLUDE") {
+    if (p.at_kw("EXCEPT") || p.at_kw("EXCLUDE")) && p.kind_ahead() is .Some(.LParen) {
         p.bump()
-        if p.at_kind(.LParen) { p.parse_name_list() }
+        p.parse_name_list()
     }
-    if p.at_kw("REPLACE") || p.at_kw("RENAME") {
+    if (p.at_kw("REPLACE") || p.at_kw("RENAME")) && p.kind_ahead() is .Some(.LParen) {
         p.bump()
         if p.at_kind(.LParen) {
             p.start(.ArgList)
@@ -1317,6 +1334,28 @@ priv fn Parser.recover_one(mut p: Parser, message: str) {
     p.start(.ErrorNode)
     if !p.at_eof() { p.bump() }
     let _ = p.finish()
+}
+
+priv fn Parser.enter_or_recover_stmt(mut p: Parser) -> bool {
+    if p.depth >= MAX_PARSE_DEPTH {
+        p.recover_stmt("nesting too deep")
+        return false
+    }
+    p.depth += 1
+    true
+}
+
+priv fn Parser.enter_or_recover_one(mut p: Parser) -> bool {
+    if p.depth >= MAX_PARSE_DEPTH {
+        p.recover_one("nesting too deep")
+        return false
+    }
+    p.depth += 1
+    true
+}
+
+priv fn Parser.leave(mut p: Parser) {
+    if p.depth > 0 { p.depth -= 1 }
 }
 
 priv fn Parser.diag_here(mut p: Parser, message: str) {
@@ -1525,7 +1564,7 @@ priv fn Parser.at_json_op(p: Parser) -> bool {
 }
 
 priv fn Parser.at_postfix(p: Parser) -> bool {
-    p.at_kind(.ColonColon) || p.at_kind(.LBracket) || p.at_kind(.Dot) || p.at_json_op() || p.at_kind(.LParen) || p.at_kw("FILTER") || p.at_kw("OVER") || (p.at_kind(.Colon) && (p.dialect is .Snowflake || p.dialect is .BigQuery))
+    p.at_kind(.ColonColon) || p.at_kind(.LBracket) || p.at_kind(.Dot) || p.at_json_op() || p.at_kind(.LParen) || p.at_kw("FILTER") || p.at_kw("OVER") || (p.at_kind(.Colon) && p.dialect is .Snowflake)
 }
 
 priv fn Parser.postfix_bp(p: Parser) -> u64 {

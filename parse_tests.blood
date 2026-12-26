@@ -1,5 +1,66 @@
 namespace bsql
 
+priv fn find_kind(cst: Cst, kind: NodeKind) -> Option<u32> {
+    for i in 0..cst.nodes.len() {
+        if cst.nodes.get_cloned(i) is .Some(n) {
+            if n.kind == kind { return .Some(i.to_u32()) }
+        }
+    }
+    .None
+}
+
+priv fn child_nodes(cst: Cst, idx: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if cst.nodes.get_cloned(idx.to_u64()) is .Some(n) {
+        let i: u32 = 0
+        while i < n.child_len {
+            let at = n.child_start.to_u64() + i.to_u64()
+            if cst.children.get_cloned(at) is .Some(ch) {
+                if ch is .Node(k) { out.push(k) }
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn node_kind_at(cst: Cst, idx: u32) -> Option<NodeKind> {
+    if cst.nodes.get_cloned(idx.to_u64()) is .Some(n) { .Some(n.kind) } else { .None }
+}
+
+priv fn nested_parens(inner: str, levels: u64) -> str {
+    let src = ""
+    let i: u64 = 0
+    while i < levels {
+        src.push("(")
+        i += 1
+    }
+    src.push(inner)
+    i = 0
+    while i < levels {
+        src.push(")")
+        i += 1
+    }
+    src
+}
+
+priv fn nested_struct(levels: u64) -> str {
+    let src = "SELECT CAST(x AS "
+    let i: u64 = 0
+    while i < levels {
+        src.push("STRUCT<")
+        i += 1
+    }
+    src.push("INT64")
+    i = 0
+    while i < levels {
+        src.push(">")
+        i += 1
+    }
+    src.push(")")
+    src
+}
+
 priv fn dialect_at_parse(i: u64) -> Dialect {
     match i % 4 {
         0 => .Postgres,
@@ -226,6 +287,49 @@ test "randomized lossless parse covers 64 generated cases" {
         let _ = assert_lossless_parse(src, dialect_at_parse(trial))
         trial += 1
     }
+}
+
+test "prefix NOT binds looser than comparison and BETWEEN" {
+    let eq = assert_clean_parse("SELECT NOT a = b", .Postgres)
+    let .Some(u) = find_kind(eq.cst, .UnaryExpr) else {
+        assert false
+        return
+    }
+    let ukids = child_nodes(eq.cst, u)
+    assert ukids.len() == 1
+    assert node_kind_at(eq.cst, ukids[0]) == .Some(.BinaryExpr)
+
+    let bt = assert_clean_parse("SELECT NOT a BETWEEN 1 AND 2", .Postgres)
+    let .Some(u2) = find_kind(bt.cst, .UnaryExpr) else {
+        assert false
+        return
+    }
+    let bkids = child_nodes(bt.cst, u2)
+    assert bkids.len() == 1
+    assert node_kind_at(bt.cst, bkids[0]) == .Some(.BinaryExpr)
+}
+
+test "star EXCEPT without paren is a set operation" {
+    for d in [Dialect.Postgres, Dialect.Sqlite, Dialect.Snowflake, Dialect.BigQuery] {
+        let r = assert_clean_parse("SELECT * EXCEPT SELECT 2", d)
+        assert r.cst.has_kind(.SetOpStmt)
+        assert r.cst.has_kind(.StarExpr)
+    }
+    let mods = assert_clean_parse("SELECT * EXCEPT (a) FROM t", .BigQuery)
+    assert mods.cst.has_kind(.StarExpr)
+}
+
+test "deep nesting stays lossless and does not overflow" {
+    let q = nested_parens("SELECT 1", 600)
+    let src_q = "SELECT * FROM $q"
+    let _ = assert_lossless_parse(src_q, .Postgres)
+    let from = nested_parens("t", 600)
+    let src_from = "SELECT * FROM $from"
+    let _ = assert_lossless_parse(src_from, .Sqlite)
+    let types = nested_struct(600)
+    let _ = assert_lossless_parse(types, .BigQuery)
+    let deeper = nested_parens("SELECT 1", 900)
+    let _ = assert_lossless_parse(deeper, .Snowflake)
 }
 
 test "parse runs inside Arena" {

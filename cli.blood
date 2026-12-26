@@ -144,15 +144,15 @@ priv fn parse_one(path: str, text: str, dialect: Dialect, dialect_name: str) -> 
     for t in lexed.tokens {
         covered += token_text(src.text, t).len()
     }
-    if covered != src.text.len() { return 1 }
-    if next_token(src.text, dialect, src.text.len()) is .Some(_) { return 1 }
+    if covered != src.text.len() { return 2 }
+    if next_token(src.text, dialect, src.text.len()) is .Some(_) { return 2 }
     let parsed = parse(src.text, dialect)
-    if !parsed.cst.has_kind(.File) { return 1 }
-    if parsed.cst.count_kind(.File) == 0 { return 1 }
-    if parsed.cst.reconstruct(src.text) != src.text { return 1 }
-    if span_text(src.text, Span { start: 0, len: 0 }).len() != 0 { return 1 }
+    if !parsed.cst.has_kind(.File) { return 2 }
+    if parsed.cst.count_kind(.File) == 0 { return 2 }
+    if parsed.cst.reconstruct(src.text) != src.text { return 2 }
+    if span_text(src.text, Span { start: 0, len: 0 }).len() != 0 { return 2 }
     let (line, col) = src.line_col(0)
-    if line != 1 || col != 1 { 1 } else { 0 }
+    if line != 1 || col != 1 { 2 } else { 0 }
 }
 
 priv fn parse_options(args: Vec<str>) -> Options fails { CliError } {
