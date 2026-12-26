@@ -160,9 +160,12 @@ test "run exit codes and output" {
         std.sys.Stdio.Capture.feed_text("select 1;\n")
         assert run(["lint", "--fix", "-"]) == 0
         assert std.sys.Stdio.Capture.stdout_text()?.contains("SELECT 1;")
-        std.sys.Stdio.Capture.clear_stderr()
-        assert run(["lint", "--format", "sarif", "tests/fixtures/bigquery.sql"]) == 2
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("SARIF 2.1.0")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("SELECT 1;\n")
+        assert run(["lint", "--format", "sarif", "-"]) == 0
+        let clean_sarif = std.sys.Stdio.Capture.stdout_text()?
+        assert clean_sarif.contains("\"version\":\"2.1.0\"")
+        assert clean_sarif.contains("\"results\":[]")
         std.sys.Stdio.Capture.feed_text("select 1;\n")
         assert run(["fmt", "-"]) == 0
         assert std.sys.Stdio.Capture.stdout_text()?.contains("SELECT 1;")

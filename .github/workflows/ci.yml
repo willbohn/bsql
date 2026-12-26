@@ -92,7 +92,9 @@ jobs:
           json_status=$?
           printf 'select 1;\n' | ./bsql lint --fix - > lint.fixed
           fix_status=$?
-          ./bsql lint --format sarif tests/fixtures/postgres.sql >/dev/null 2>sarif.err
+          printf 'SELECT 1;\n' | ./bsql lint --format sarif - > lint.sarif
+          sarif_clean_status=$?
+          printf 'select 1;\n' | ./bsql lint --format sarif - > lint-bad.sarif
           sarif_status=$?
           set -e
           test "$lint_status" -eq 1
@@ -101,8 +103,12 @@ jobs:
           grep -F "\"rule\":\"BSQL001\"" lint.json
           test "$fix_status" -eq 0
           grep -F "SELECT 1;" lint.fixed
-          test "$sarif_status" -eq 2
-          grep -F "SARIF 2.1.0" sarif.err
+          test "$sarif_clean_status" -eq 0
+          grep -F '"version":"2.1.0"' lint.sarif
+          grep -F '"results":[]' lint.sarif
+          test "$sarif_status" -eq 1
+          grep -F '"ruleId":"BSQL001"' lint-bad.sarif
+          grep -F '"uri":"stdin"' lint-bad.sarif
 
           lint_tmp=$(mktemp -d)
           printf 'select 1;\n' > "$lint_tmp/q.sql"
@@ -131,3 +137,9 @@ jobs:
             ./bsql fmt --check --dialect "$dialect" "$dest"
             ./bsql fmt --diff --dialect "$dialect" "$dest"
           done
+
+      - name: Validate SARIF 2.1.0 schema
+        run: |
+          set -eu
+          python3 -m pip install --user jsonschema
+          python3 tests/validate_sarif.py ./bsql

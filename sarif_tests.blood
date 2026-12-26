@@ -1,0 +1,255 @@
+namespace bsql
+
+priv fn sarif_lint_pg(src: str) -> LintResult {
+    lint_sql(src, .Postgres, Config.default())
+}
+
+priv fn one_file(path: str, src: str) -> str {
+    let files: Vec<SarifFile> = []
+    files.push(SarifFile { path: path.clone(), src: src.clone(), diagnostics: sarif_lint_pg(src).diagnostics })
+    format_sarif(files)
+}
+
+priv fn rule_index_of(code: str) -> u64 {
+    let i: u64 = 0
+    for r in all_rules() {
+        if r.code == code { return i }
+        i += 1
+    }
+    99
+}
+
+priv fn assert_single_run(runs: std.json.Cursor) {
+    match try runs.index(1) {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+}
+
+test "SARIF 2.1.0 required fields and empty results" {
+    let json = one_file("clean.sql", "SELECT 1;\n")
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes)
+    assert root.field("$$schema")?.as_str()? == "https://json.schemastore.org/sarif-2.1.0.json"
+    assert root.field("version")?.as_str()? == "2.1.0"
+    let runs = root.field("runs")?
+    assert runs.kind()? is .Array
+    let run = runs.index(0)?
+    let driver = run.field("tool")?.field("driver")?
+    assert driver.field("name")?.as_str()? == "bsql"
+    assert driver.field("version")?.as_str()? == VERSION
+    assert driver.field("informationUri")?.as_str()? == "https://github.com/willbohn/bsql"
+    let rules = driver.field("rules")?
+    assert rules.kind()? is .Array
+    let n: u64 = 0
+    let it = rules
+    while it.next_elem()? is .Some(item) {
+        assert item.field("id")?.as_str()?.starts_with("BSQL")
+        assert !item.field("name")?.as_str()?.is_empty()
+        assert !item.field("shortDescription")?.field("text")?.as_str()?.is_empty()
+        assert !item.field("fullDescription")?.field("text")?.as_str()?.is_empty()
+        let level = item.field("defaultConfiguration")?.field("level")?.as_str()?
+        assert level == "error" || level == "warning" || level == "note"
+        n += 1
+    }
+    assert n == 13
+    assert rules.index(0)?.field("id")?.as_str()? == "BSQL000"
+    assert rules.index(12)?.field("id")?.as_str()? == "BSQL012"
+    let results = run.field("results")?
+    assert results.kind()? is .Array
+    assert results.next_elem()? is .None
+    assert json.contains("\"results\":[]")
+}
+
+test "SARIF ruleIndex aligns with tool.driver.rules" {
+    let json = one_file("q.sql", "select 1;\n")
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes)
+    let run = root.field("runs")?.index(0)?
+    let rules = run.field("tool")?.field("driver")?.field("rules")?
+    let results = run.field("results")?
+    let found = false
+    while results.next_elem()? is .Some(item) {
+        let rule_id = item.field("ruleId")?.as_str()?
+        let idx = item.field("ruleIndex")?.as_u64()?
+        assert rules.index(idx)?.field("id")?.as_str()? == rule_id
+        assert idx == rule_index_of(rule_id)
+        let level = item.field("level")?.as_str()?
+        assert level == "error" || level == "warning" || level == "note"
+        assert !item.field("message")?.field("text")?.as_str()?.is_empty()
+        let loc = item.field("locations")?.index(0)?
+        let reg = loc.field("physicalLocation")?.field("region")?
+        assert reg.field("startLine")?.as_u64()? >= 1
+        assert reg.field("startColumn")?.as_u64()? >= 1
+        assert loc.field("physicalLocation")?.field("artifactLocation")?.field("uri")?.as_str()? == "q.sql"
+        if rule_id == "BSQL001" { found = true }
+    }
+    assert found
+}
+
+test "SARIF multi-file output uses one runs entry" {
+    let files: Vec<SarifFile> = []
+    files.push(SarifFile { path: "a.sql", src: "select 1;\n", diagnostics: sarif_lint_pg("select 1;\n").diagnostics })
+    files.push(SarifFile { path: "b.sql", src: "SELECT * FROM t;\n", diagnostics: sarif_lint_pg("SELECT * FROM t;\n").diagnostics })
+    let json = format_sarif(files)
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes)
+    let runs = root.field("runs")?
+    assert runs.index(0)?.kind()? is .Object
+    assert_single_run(runs)
+    let results = runs.index(0)?.field("results")?
+    let saw_a = false
+    let saw_b = false
+    while results.next_elem()? is .Some(item) {
+        let uri = item.field("locations")?.index(0)?.field("physicalLocation")?.field("artifactLocation")?.field("uri")?.as_str()?
+        if uri == "a.sql" { saw_a = true }
+        if uri == "b.sql" { saw_b = true }
+    }
+    assert saw_a
+    assert saw_b
+}
+
+test "SARIF UTF-8 columns count characters before a violation" {
+    let src = "SELECT 'café' != 1;\n"
+    let json = one_file("utf8.sql", src)
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes)
+    let results = root.field("runs")?.index(0)?.field("results")?
+    let found = false
+    while results.next_elem()? is .Some(item) {
+        if item.field("ruleId")?.as_str()? == "BSQL011" {
+            let reg = item.field("locations")?.index(0)?.field("physicalLocation")?.field("region")?
+            // SELECT 'café' != 1; café is 4 chars, so != starts at column 15
+            assert reg.field("startLine")?.as_u64()? == 1
+            assert reg.field("startColumn")?.as_u64()? == 15
+            assert reg.field("endColumn")?.as_u64()? == 17
+            found = true
+        }
+    }
+    assert found
+}
+
+test "SARIF omits end region on zero-length EOF spans" {
+    let src = "SELECT 1;"
+    let json = one_file("eof.sql", src)
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes)
+    let results = root.field("runs")?.index(0)?.field("results")?
+    let found = false
+    while results.next_elem()? is .Some(item) {
+        if item.field("ruleId")?.as_str()? == "BSQL003" {
+            let reg = item.field("locations")?.index(0)?.field("physicalLocation")?.field("region")?
+            assert reg.field("startLine")?.as_u64()? == 1
+            assert reg.field("startColumn")?.as_u64()? == 10
+            assert reg.opt_field("endLine")? is .None
+            assert reg.opt_field("endColumn")? is .None
+            found = true
+        }
+    }
+    assert found
+}
+
+test "SARIF multiline spans include endLine and endColumn" {
+    let long = "SELECT 1234567890\nFROM t;\n"
+    let cfg = Config.default()
+    cfg.max_line_length = 10
+    let files: Vec<SarifFile> = []
+    files.push(SarifFile { path: "long.sql", src: long.clone(), diagnostics: lint_sql(long, .Postgres, cfg).diagnostics })
+    let json = format_sarif(files)
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes)
+    let results = root.field("runs")?.index(0)?.field("results")?
+    let found = false
+    while results.next_elem()? is .Some(item) {
+        if item.field("ruleId")?.as_str()? == "BSQL005" {
+            let reg = item.field("locations")?.index(0)?.field("physicalLocation")?.field("region")?
+            assert reg.field("startLine")?.as_u64()? == 1
+            assert reg.field("startColumn")?.as_u64()? == 1
+            assert reg.field("endLine")?.as_u64()? == 1
+            assert reg.field("endColumn")?.as_u64()? > 1
+            found = true
+        }
+    }
+    assert found
+}
+
+test "SARIF multiline diagnostic region spans lines" {
+    let src = "SELECT 1 /*\n  x\n*/ FROM t;\n"
+    let files: Vec<SarifFile> = []
+    let diags: Vec<Diagnostic> = []
+    diags.push(Diagnostic {
+        rule: "BSQL000",
+        severity: .Error,
+        span: Span { start: 9, len: 8 },
+        message: "multiline \"span\"",
+        fix: .None,
+    })
+    files.push(SarifFile { path: "m.sql", src: src, diagnostics: diags })
+    let json = format_sarif(files)
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes)
+    let item = root.field("runs")?.index(0)?.field("results")?.index(0)?
+    let reg = item.field("locations")?.index(0)?.field("physicalLocation")?.field("region")?
+    assert reg.field("startLine")?.as_u64()? == 1
+    assert reg.field("endLine")?.as_u64()? == 3
+    assert item.field("message")?.field("text")?.as_str()? == "multiline \"span\""
+    assert json.contains("multiline \\\"span\\\"")
+}
+
+test "SARIF URI normalization and JSON escaping" {
+    assert sarif_uri("-") == "stdin"
+    assert sarif_uri("./q.sql") == "q.sql"
+    assert sarif_uri("dir\\q.sql") == "dir/q.sql"
+    assert sarif_uri("my file.sql") == "my%20file.sql"
+    assert sarif_uri("./dir/a b.sql") == "dir/a%20b.sql"
+    let files: Vec<SarifFile> = []
+    files.push(SarifFile { path: "-", src: "select 1;\n", diagnostics: sarif_lint_pg("select 1;\n").diagnostics })
+    let json = format_sarif(files)
+    assert json.contains("\"uri\":\"stdin\"")
+    let spaced: Vec<SarifFile> = []
+    spaced.push(SarifFile { path: "./my file.sql", src: "select 1;\n", diagnostics: sarif_lint_pg("select 1;\n").diagnostics })
+    let spaced_json = format_sarif(spaced)
+    assert spaced_json.contains("\"uri\":\"my%20file.sql\"")
+}
+
+test "CLI --format sarif exit codes for clean violating multi-file and stdin" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("SELECT 1;\n")
+        assert run(["lint", "--format", "sarif", "-"]) == 0
+        let clean = std.sys.Stdio.Capture.stdout_text()?
+        assert clean.contains("\"version\":\"2.1.0\"")
+        assert clean.contains("\"results\":[]")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("select 1;\n")
+        assert run(["lint", "--format", "sarif", "-"]) == 1
+        let bad = std.sys.Stdio.Capture.stdout_text()?
+        assert bad.contains("\"ruleId\":\"BSQL001\"")
+        assert bad.contains("\"uri\":\"stdin\"")
+        assert bad.contains("\"$$schema\"")
+
+        let a = "/tmp/bsql-sarif-a.sql"
+        let b = "/tmp/bsql-sarif-b.sql"
+        std.sys.write_text(a, "select 1;\n")?
+        std.sys.write_text(b, "SELECT * FROM t;\n")?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["lint", "--format", "sarif", a, b]) == 1
+        let multi = std.sys.Stdio.Capture.stdout_text()?
+        assert multi.contains("bsql-sarif-a.sql")
+        assert multi.contains("bsql-sarif-b.sql")
+        let multi_bytes = std.bytes.of_str(multi.trim())
+        let root = std.json.Cursor.new(multi_bytes)
+        assert_single_run(root.field("runs")?)
+        assert root.field("version")?.as_str()? == "2.1.0"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text("select 1;\n")
+        assert run(["lint", "--format", "sarif", "--fix", "-"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("SELECT 1;")
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("\"version\":\"2.1.0\"")
+        assert err.contains("\"results\":[]")
+    }
+}
