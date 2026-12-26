@@ -1578,7 +1578,7 @@ priv fn Parser.at_type_start(p: Parser) -> bool {
 }
 
 priv fn Parser.at_reserved_alias_stop(p: Parser) -> bool {
-    p.at_clause_kw() || p.at_set_op() || p.at_join_start() || p.at_stmt_kw() || p.at_kw("ASC") || p.at_kw("DESC") || p.at_kw("ON") || p.at_kw("USING") || p.at_kw("VALUES") || p.at_kw("SET") || p.at_kw("DEFAULT") || p.at_kw("AS") || p.at_kw("INTO") || p.at_kw("WHERE") || p.at_kw("WHEN") || p.at_kw("THEN") || p.at_kw("ELSE") || p.at_kw("END") || p.at_kw("AND") || p.at_kw("OR") || p.at_kw("NOT") || p.at_kw("IN") || p.at_kw("IS") || p.at_kw("LIKE") || p.at_kw("BETWEEN") || p.at_kw("RETURNING") || p.at_kw("CONFLICT") || p.at_kw("DO") || p.at_kw("FILTER") || p.at_kw("OVER") || p.at_kw("PARTITION") || p.at_kw("ROWS") || p.at_kw("RANGE") || p.at_kw("GROUPS") || p.at_kw("NULLS") || p.at_kw("LATERAL") || p.at_kw("TABLE") || p.at_kw("SELECT")
+    p.at_clause_kw() || p.at_set_op() || p.at_join_start() || p.at_stmt_kw() || p.at_kw("ASC") || p.at_kw("DESC") || p.at_kw("ON") || p.at_kw("USING") || p.at_kw("VALUES") || p.at_kw("SET") || p.at_kw("DEFAULT") || p.at_kw("AS") || p.at_kw("INTO") || p.at_kw("WHERE") || p.at_kw("WHEN") || p.at_kw("THEN") || p.at_kw("ELSE") || p.at_kw("END") || p.at_kw("AND") || p.at_kw("OR") || p.at_kw("NOT") || p.at_kw("IN") || p.at_kw("IS") || p.at_kw("LIKE") || p.at_kw("BETWEEN") || p.at_kw("RETURNING") || p.at_kw("CONFLICT") || p.at_kw("DO") || p.at_kw("FILTER") || p.at_kw("OVER") || p.at_kw("PARTITION") || p.at_kw("ROWS") || p.at_kw("RANGE") || p.at_kw("GROUPS") || p.at_kw("NULLS") || p.at_kw("LATERAL") || p.at_kw("TABLE") || p.at_kw("SELECT") || p.at_kw("COLLATE") || p.at_kw("AT") || p.at_kw("IGNORE") || p.at_kw("RESPECT") || p.at_kw("WITHIN")
 }
 
 priv fn Parser.at_interval_unit(p: Parser) -> bool {

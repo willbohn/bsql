@@ -61,6 +61,9 @@ test "BSQL002 trailing whitespace skips protected ranges" {
     assert !has_rule(multi.diagnostics, "BSQL002")
     let block = lint_pg("SELECT 1 /*  \n  */;\n")
     assert !has_rule(block.diagnostics, "BSQL002")
+    let quoted = "SELECT \"a  \nb\" FROM t;\n"
+    assert !has_rule(lint_pg(quoted).diagnostics, "BSQL002")
+    assert fix_pg(quoted).fixed == quoted
     assert_clean_after_fix("SELECT 1;  \n", "BSQL002")
     assert fix_pg("SELECT 1;  \n").fixed == "SELECT 1;\n"
 }
@@ -111,12 +114,25 @@ test "BSQL007 explicit column alias" {
     assert !has_rule(good.diagnostics, "BSQL007")
     assert_clean_after_fix("SELECT a b FROM t;\n", "BSQL007")
     assert fix_pg("SELECT a b FROM t;\n").fixed.contains("AS b")
+    assert_alias_fix_unchanged("SELECT a COLLATE nocase FROM t;\n")
+    assert_alias_fix_unchanged("SELECT a COLLATE \"C\" AS b FROM t;\n")
+    assert_alias_fix_unchanged("SELECT a AT TIME ZONE 'UTC' FROM t;\n")
+    assert_alias_fix_unchanged("SELECT a IGNORE NULLS FROM t;\n")
+    assert_alias_fix_unchanged("SELECT a WITHIN GROUP (ORDER BY b) FROM t;\n")
+}
+
+priv fn assert_alias_fix_unchanged(src: str) {
+    let fixed = fix_pg(src)
+    assert fixed.fixed == src
+    assert !has_rule(fixed.diagnostics, "BSQL007")
+    assert !has_rule(lint_pg(src).diagnostics, "BSQL007")
 }
 
 test "BSQL008 distinct with group by" {
     assert has_rule(lint_pg("SELECT DISTINCT a FROM t GROUP BY a;\n").diagnostics, "BSQL008")
     assert !has_rule(lint_pg("SELECT DISTINCT a FROM t;\n").diagnostics, "BSQL008")
     assert !has_rule(lint_pg("SELECT a FROM t GROUP BY a;\n").diagnostics, "BSQL008")
+    assert !has_rule(lint_pg("SELECT DISTINCT ON (a) a FROM t GROUP BY a;\n").diagnostics, "BSQL008")
 }
 
 test "BSQL009 positional order and group" {
@@ -124,6 +140,13 @@ test "BSQL009 positional order and group" {
     assert has_rule(lint_pg("SELECT a FROM t GROUP BY 1, 2;\n").diagnostics, "BSQL009")
     assert !has_rule(lint_pg("SELECT a FROM t ORDER BY a;\n").diagnostics, "BSQL009")
     assert !has_rule(lint_pg("SELECT a FROM t GROUP BY a;\n").diagnostics, "BSQL009")
+    assert rule_count(lint_pg("SELECT a FROM t ORDER BY a + 1;\n").diagnostics, "BSQL009") == 0
+    assert rule_count(lint_pg("SELECT a FROM t GROUP BY a + 1;\n").diagnostics, "BSQL009") == 0
+    assert rule_count(lint_pg("SELECT a FROM t ORDER BY abs(a, 1);\n").diagnostics, "BSQL009") == 0
+    assert rule_count(lint_pg("SELECT a FROM t GROUP BY ROLLUP(1);\n").diagnostics, "BSQL009") == 0
+    let mixed = lint_pg("SELECT a FROM t ORDER BY 1 DESC, a + 2;\n")
+    assert rule_count(mixed.diagnostics, "BSQL009") == 1
+    assert has_rule(lint_pg("SELECT a FROM t ORDER BY (1);\n").diagnostics, "BSQL009")
 }
 
 test "BSQL010 unqualified dml" {
@@ -151,6 +174,10 @@ test "BSQL012 jinja spacing preserves trim markers" {
     let trimmed = fix_pg("SELECT {{-ref('x')-}};\n")
     assert trimmed.fixed.contains("{{- ref('x') -}}")
     assert !has_rule(lint_pg("SELECT {{- ref('x') -}};\n").diagnostics, "BSQL012")
+    assert !has_rule(lint_pg("{%- -%}\nSELECT 1;\n").diagnostics, "BSQL012")
+    assert !has_rule(lint_pg("{{- -}}\nSELECT 1;\n").diagnostics, "BSQL012")
+    assert fix_pg("{%- -%}\nSELECT 1;\n").fixed == "{%- -%}\nSELECT 1;\n"
+    assert fix_pg("{{- -}}\nSELECT 1;\n").fixed == "{{- -}}\nSELECT 1;\n"
 }
 
 test "noqa blanket and targeted suppressions" {
@@ -245,6 +272,15 @@ test "json output is valid and escaped" {
     assert json.contains("\"fixable\":true")
     let quoted = format_diagnostics_json("a\"b.sql", "select 1;\n", r.diagnostics)
     assert quoted.contains("a\\\"b.sql")
+    let merged = merge_diagnostics_json([
+        format_diagnostics_json("a.sql", "select 1;\n", lint_pg("select 1;\n").diagnostics),
+        format_diagnostics_json("b.sql", "select 2;\n", lint_pg("select 2;\n").diagnostics),
+    ])
+    assert merged.starts_with("[")
+    assert merged.ends_with("]")
+    assert merged.contains("\"file\":\"a.sql\"")
+    assert merged.contains("\"file\":\"b.sql\"")
+    assert !merged.contains("][")
 }
 
 test "rule catalog lists twelve core rules" {

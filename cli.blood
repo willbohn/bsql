@@ -176,6 +176,8 @@ priv fn lint_inputs(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } fai
     let paths = opts.paths.clone()
     if paths.is_empty() { paths.push("-") }
     let any = false
+    let json_parts: Vec<str> = []
+    let json_stderr = false
     for path in paths {
         let stdin = path == "-"
         let text = if stdin { read_stdin()? } else { std.sys.Fs.read_text(path)? }
@@ -192,12 +194,8 @@ priv fn lint_inputs(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } fai
         let report_src = if opts.fix { result.fixed.clone() } else { text.clone() }
         let label = if stdin { "-" } else { path.clone() }
         if format is .Json {
-            let json = format_diagnostics_json(label, report_src, result.diagnostics)
-            if opts.fix && stdin {
-                std.sys.Stdio.eprintln(json)
-            } else {
-                std.sys.Stdio.write_out("$json\n")?
-            }
+            json_parts.push(format_diagnostics_json(label, report_src, result.diagnostics))
+            if opts.fix && stdin { json_stderr = true }
         } else {
             let rendered = format_diagnostics_text(label, report_src, result.diagnostics)
             if !rendered.is_empty() {
@@ -207,6 +205,14 @@ priv fn lint_inputs(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } fai
                     std.sys.Stdio.write_out(rendered)?
                 }
             }
+        }
+    }
+    if format is .Json {
+        let json = merge_diagnostics_json(json_parts)
+        if json_stderr {
+            std.sys.Stdio.eprintln(json)
+        } else {
+            std.sys.Stdio.write_out("$json\n")?
         }
     }
     if any { 1 } else { 0 }

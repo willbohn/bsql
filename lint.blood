@@ -181,6 +181,29 @@ pub fn format_diagnostics_json(path: str, src: str, diags: Vec<Diagnostic>) -> s
     buf.to_str() catch { std.Malformed { .. } => "[]" }
 }
 
+/// Merge per-file JSON diagnostic arrays into one valid JSON array.
+pub fn merge_diagnostics_json(parts: Vec<str>) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("[")
+    let first = true
+    for part in parts {
+        let inner = json_array_inner(part)
+        if inner.is_empty() { continue }
+        if !first { buf.push_str(",") }
+        buf.push_str(inner)
+        first = false
+    }
+    buf.push_str("]")
+    buf.to_str() catch { std.Malformed { .. } => "[]" }
+}
+
+priv fn json_array_inner(part: str) -> str {
+    let t = part.trim()
+    if t.len() < 2 { return "" }
+    if t.byte(0) != '[' || t.byte(t.len() - 1) != ']' { return "" }
+    t[1..t.len() - 1].trim().clone()
+}
+
 priv fn json_str_opts() -> std.json.PutStrOptions {
     std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
 }
@@ -199,7 +222,7 @@ priv fn collect_diagnostics(src: str, dialect: Dialect, cfg: Config) -> Vec<Diag
             })
         }
     }
-    collect_rule_diagnostics(src, dialect, cfg, parsed.cst, mut out)
+    collect_rule_diagnostics(src, dialect, cfg, parsed.cst, parsed.diagnostics, mut out)
     apply_noqa(src, parsed.cst.tokens, mut out)
     keep_enabled(cfg, mut out)
     sort_diagnostics(mut out)

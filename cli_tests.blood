@@ -153,6 +153,9 @@ test "run exit codes and output" {
         assert run(["lint", "--format", "json", "-"]) == 1
         let lint_json = std.sys.Stdio.Capture.stdout_text()?
         assert lint_json.contains("\"rule\":\"BSQL001\"")
+        assert lint_json.starts_with("[")
+        assert lint_json.contains("]")
+        assert !lint_json.contains("][")
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.feed_text("select 1;\n")
         assert run(["lint", "--fix", "-"]) == 0
@@ -193,5 +196,22 @@ test "run exit codes and output" {
         std.sys.Stdio.Capture.clear_stderr()
         assert run(["nope"]) == 2
         assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown subcommand")
+    }
+}
+
+test "lint json merges diagnostics from multiple files" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
+        let a = "/tmp/bsql-lint-json-a.sql"
+        let b = "/tmp/bsql-lint-json-b.sql"
+        std.sys.write_text(a, "select 1;\n")?
+        std.sys.write_text(b, "select 2;\n")?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["lint", "--format", "json", a, b]) == 1
+        let json = std.sys.Stdio.Capture.stdout_text()?
+        assert json.starts_with("[")
+        assert json.contains("bsql-lint-json-a.sql")
+        assert json.contains("bsql-lint-json-b.sql")
+        assert json.contains("BSQL001")
+        assert !json.contains("][")
     }
 }
