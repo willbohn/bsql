@@ -1,0 +1,167 @@
+namespace bsql
+
+priv fn fmt_default(src: str, dialect: Dialect) -> FormatResult {
+    format_sql(src, dialect, FormatOptions.default())
+}
+
+priv fn assert_idempotent(src: str, dialect: Dialect) {
+    let once = fmt_default(src, dialect)
+    let twice = fmt_default(once.output, dialect)
+    assert twice.output == once.output
+}
+
+test "empty and whitespace-only input formats to empty" {
+    let a = fmt_default("", .Postgres)
+    assert a.output == ""
+    assert !a.changed
+    let b = fmt_default("  \n\t  \n", .Sqlite)
+    assert b.output == ""
+    assert b.changed
+}
+
+test "keywords uppercase and identifiers stay" {
+    let r = fmt_default("select id, Name from Users", .Postgres)
+    assert r.output.contains("SELECT")
+    assert r.output.contains("FROM")
+    assert r.output.contains("id")
+    assert r.output.contains("Name")
+    assert r.output.contains("Users")
+    assert !r.output.contains("select")
+}
+
+test "simple select clause layout" {
+    let r = fmt_default("select a, b from t where a = 1", .Postgres)
+    assert r.changed
+    assert r.output == "SELECT\n    a,\n    b\nFROM t\nWHERE a = 1\n"
+    assert_idempotent("select a, b from t where a = 1", .Postgres)
+}
+
+test "cte join case set ops and dml layout" {
+    let cte = fmt_default("with src as (select 1 as n) select * from src", .Postgres)
+    assert cte.output.contains("WITH src AS (")
+    assert cte.output.contains("SELECT 1 AS n")
+    let join = fmt_default("select a from t join u on t.id = u.id", .Postgres)
+    assert join.output.contains("JOIN u ON t.id = u.id")
+    let case = fmt_default("select case when a = 1 then 2 else 3 end", .Postgres)
+    assert case.output.contains("CASE")
+    assert case.output.contains("WHEN a = 1 THEN 2")
+    assert case.output.contains("ELSE 3")
+    assert case.output.contains("END")
+    let setop = fmt_default("select 1 union all select 2", .Postgres)
+    assert setop.output.contains("UNION ALL")
+    let ins = fmt_default("insert into t (a, b) values (1, 2)", .Sqlite)
+    assert ins.output.contains("INSERT INTO t (a, b) VALUES (1, 2)")
+    let upd = fmt_default("update t set a = 1 where b = 2", .Sqlite)
+    assert upd.output.contains("UPDATE t SET a = 1")
+    let del = fmt_default("delete from t where a = 1", .Sqlite)
+    assert del.output.contains("DELETE FROM t")
+    let crt = fmt_default("create table t (id integer, name text)", .Postgres)
+    assert crt.output.contains("CREATE TABLE t (id integer, name text)")
+    assert_idempotent("with src as (select 1 as n) select * from src", .Postgres)
+    assert_idempotent("select case when a = 1 then 2 else 3 end", .Postgres)
+    assert_idempotent("select 1 union all select 2 intersect select 2 except select 3", .Postgres)
+}
+
+test "operator and punctuation spacing" {
+    let r = fmt_default("select a+b*c, d=1, e<>2, f||g from t", .Postgres)
+    assert r.output.contains("a + b * c")
+    assert r.output.contains("d = 1")
+    assert r.output.contains("e <> 2")
+    assert r.output.contains("f || g")
+    assert r.output.contains("a + b * c,")
+    assert_idempotent("select a+b*c, d=1, e<>2, f||g from t", .Postgres)
+}
+
+test "line comment is preserved and followed by newline" {
+    let r = fmt_default("select 1 -- keep me\n, 2", .Postgres)
+    assert r.output.contains("-- keep me")
+    let idx = r.output.find("-- keep me") ?? 0
+    let after = idx + "-- keep me".len()
+    assert after < r.output.len()
+    assert r.output.byte(after) == '\n'
+    assert_idempotent("select 1 -- keep me\n, 2", .Postgres)
+}
+
+test "block comment inner text is preserved" {
+    let r = fmt_default("select /* keep  inner */ 1", .Postgres)
+    assert r.output.contains("/* keep  inner */")
+    assert_idempotent("select /* keep  inner */ 1", .Postgres)
+}
+
+test "dbt jinja fixture is preserved and idempotent" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("tests/fixtures/dbt_jinja.sql")?
+        let r = fmt_default(text, .Postgres)
+        assert r.output.contains("{{ config(materialized='incremental', unique_key='id') }}")
+        assert r.output.contains("{{ source('raw', 'events') }}")
+        assert r.output.contains("{%- if is_incremental() %}")
+        assert r.output.contains("{%- endif %}")
+        assert r.output.contains("{# quotes inside jinja must not close early: {{ ref('a}}b') }} #}")
+        assert r.output.contains("-- {{ ref('x') }} stays inside this SQL line comment")
+        assert_idempotent(text, .Postgres)
+    }
+}
+
+test "malformed sql keeps error text" {
+    let src = "SELECT FROM; SELECT 1 AS n"
+    let r = fmt_default(src, .Postgres)
+    assert r.has_errors
+    assert r.output.contains("SELECT")
+    assert r.output.contains("1")
+    assert_idempotent(src, .Postgres)
+}
+
+test "unified diff reports path and hunks" {
+    let d = unified_diff("q.sql", "select 1\n", "SELECT 1\n")
+    assert d.contains("--- q.sql")
+    assert d.contains("+++ q.sql")
+    assert d.contains("-select 1")
+    assert d.contains("+SELECT 1")
+    assert unified_diff("q.sql", "SELECT 1\n", "SELECT 1\n") == ""
+}
+
+test "dialect literals and operators stay intact" {
+    let pg = fmt_default("select u.meta->>'email', '{}'::jsonb, $$tag$$dollar$$tag$$ from t", .Postgres)
+    assert pg.output.contains("->>")
+    assert pg.output.contains("::jsonb")
+    assert pg.output.contains("$$tag$$dollar$$tag$$")
+    let sf = fmt_default("select payload:customer.name, payload:\"raw\" from t", .Snowflake)
+    assert sf.output.contains("payload:customer.name")
+    assert sf.output.contains("payload:\"raw\"")
+    let bq = fmt_default("select * except (a) replace (b as c) from `p.d.t`", .BigQuery)
+    assert bq.output.contains("* EXCEPT (a) REPLACE (b AS c)")
+    assert bq.output.contains("`p.d.t`")
+    let sl = fmt_default("select \"user\".id, `user`.name, [user].email from \"user\"", .Sqlite)
+    assert sl.output.contains("\"user\".id")
+    assert sl.output.contains("`user`.name")
+    assert sl.output.contains("[user].email")
+}
+
+test "leading comments stay attached" {
+    let r = fmt_default("-- lead\nselect 1", .Postgres)
+    assert r.output.starts_with("-- lead\n")
+    assert r.output.contains("SELECT 1")
+    assert_idempotent("-- lead\nselect 1", .Postgres)
+}
+
+test "fixtures format idempotently across dialects" {
+    provide { std.sys.SystemFs } {
+        let files = [
+            ("tests/fixtures/postgres.sql", Dialect.Postgres),
+            ("tests/fixtures/sqlite.sql", Dialect.Sqlite),
+            ("tests/fixtures/snowflake.sql", Dialect.Snowflake),
+            ("tests/fixtures/bigquery.sql", Dialect.BigQuery),
+            ("tests/fixtures/dbt_jinja.sql", Dialect.Postgres),
+        ]
+        for pair in files {
+            let text = std.sys.Fs.read_text(pair.0)?
+            for d in [Dialect.Postgres, Dialect.Sqlite, Dialect.Snowflake, Dialect.BigQuery] {
+                let once = format_sql(text, d, FormatOptions.default())
+                let twice = format_sql(once.output, d, FormatOptions.default())
+                assert twice.output == once.output
+            }
+            let native = format_sql(text, pair.1, FormatOptions.default())
+            assert !native.output.is_empty()
+        }
+    }
+}

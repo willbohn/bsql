@@ -37,6 +37,7 @@ test "lint and fmt parse flags and paths" {
             assert opts.dialect == .Some(.Postgres)
             assert opts.format == .Some(.Sarif)
             assert opts.check
+            assert !opts.diff
             assert !opts.fix
             assert opts.paths.len() == 2
             assert opts.paths[0] == "a.sql"
@@ -45,10 +46,11 @@ test "lint and fmt parse flags and paths" {
         _ => assert false,
     }
 
-    match parse_ok(["fmt", "--dialect=sqlite", "--format=diff", "--fix", "q.sql"]) {
+    match parse_ok(["fmt", "--dialect=sqlite", "--format=diff", "--diff", "--fix", "q.sql"]) {
         .Fmt { opts } => {
             assert opts.dialect == .Some(.Sqlite)
             assert opts.format == .Some(.Diff)
+            assert opts.diff
             assert opts.fix
             assert !opts.check
             assert opts.paths.len() == 1
@@ -127,6 +129,7 @@ test "run exit codes and output" {
         assert help.contains("--dialect")
         assert help.contains("--format")
         assert help.contains("--check")
+        assert help.contains("--diff")
         assert help.contains("--fix")
 
         std.sys.Stdio.Capture.clear_stdout()
@@ -138,8 +141,20 @@ test "run exit codes and output" {
         assert run(["fmt", "--check", "--format", "json"]) == 0
         std.sys.Stdio.Capture.feed_text("SELECT 1;\n")
         assert run(["lint", "-"]) == 0
-        std.sys.Stdio.Capture.feed_text("SELECT 1;\n")
+        std.sys.Stdio.Capture.feed_text("select 1;\n")
         assert run(["fmt", "-"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("SELECT 1;")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("select 1;\n")
+        assert run(["fmt", "--check", "-"]) == 1
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("select 1;\n")
+        assert run(["fmt", "--diff", "-"]) == 1
+        let diff = std.sys.Stdio.Capture.stdout_text()?
+        assert diff.contains("--- stdin")
+        assert diff.contains("+++ stdin")
 
         assert run(["--bogus"]) == 2
         assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown flag")

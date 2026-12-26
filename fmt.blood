@@ -1,0 +1,1697 @@
+namespace bsql
+
+/// Formatter knobs. Defaults: 4-space indent, uppercase keywords, trailing newline.
+@derive(Copy)
+pub struct FormatOptions {
+    pub indent_width: u64 = 4,
+    pub uppercase_keywords: bool = true,
+    pub trailing_newline: bool = true,
+}
+
+/// Canonical default formatter options.
+pub fn FormatOptions.default() -> FormatOptions {
+    FormatOptions { indent_width: 4, uppercase_keywords: true, trailing_newline: true }
+}
+
+/// Formatted SQL plus whether the text changed or the parse saw errors.
+pub struct FormatResult {
+    pub output: str,
+    pub changed: bool,
+    pub has_errors: bool,
+}
+
+/// Per-token CST context used by the iterative printer.
+@derive(Copy)
+priv struct TokMeta {
+    parent: NodeKind,
+    in_ident: bool,
+    in_type: bool,
+    in_call: bool,
+    in_insert: bool,
+    in_create: bool,
+    in_error: bool,
+    error_first: u32,
+    error_last: u32,
+    clause_break: bool,
+    join_break: bool,
+    item_break: bool,
+    set_break: bool,
+    case_break: bool,
+    when_break: bool,
+    else_break: bool,
+    end_break: bool,
+    stmt_break: bool,
+    jinja_line: bool,
+    subquery_open: bool,
+    subquery_close: bool,
+    cte_open: bool,
+    cte_close: bool,
+    and_break: bool,
+}
+
+/// Growable formatted output with indent and comment state.
+priv struct Writer {
+    out: str,
+    indent: u64,
+    indent_width: u64,
+    at_line_start: bool,
+    after_line_comment: bool,
+    last_kind: Option<TokenKind>,
+    last_text: str,
+    last_unary: bool,
+    emitted: bool,
+    line_fresh: bool,
+    query_indent: u64,
+    insert_cols: bool,
+    create_cols: bool,
+}
+
+@derive(Copy)
+priv struct DiffOp {
+    kind: u8,
+    ai: u64,
+    bi: u64,
+}
+
+/// Format `src` for `dialect` using the lossless CST from `parse`.
+///
+/// Comments, string literals, quoted identifiers, and dbt/Jinja tags keep their
+/// exact inner text. `.Error` subtrees are copied verbatim. Empty or
+/// whitespace-only input formats to `""`.
+pub fn format_sql(src: str, dialect: Dialect, opts: FormatOptions) -> FormatResult {
+    if is_blank(src) {
+        return FormatResult { output: "", changed: !src.is_empty(), has_errors: false }
+    }
+    let parsed = parse(src, dialect)
+    let has_errors = !parsed.diagnostics.is_empty() || parsed.cst.has_kind(.ErrorNode) || has_error_token(parsed.cst)
+    let output = print_cst(src, dialect, opts, parsed.cst)
+    FormatResult { output: output.clone(), changed: output != src, has_errors }
+}
+
+/// Unified diff of `old` versus `new` labeled with `path`. Empty when equal.
+pub fn unified_diff(path: str, old: str, new: str) -> str {
+    if old == new { return "" }
+    let a = split_diff_lines(old)
+    let b = split_diff_lines(new)
+    let ops = diff_ops(a, b)
+    let out = "--- $path\n+++ $path\n"
+    let i: u64 = 0
+    while i < ops.len() {
+        if ops[i].kind == 0 {
+            i += 1
+        } else {
+            let hunk = hunk_bounds(ops, i)
+            emit_hunk(mut out, ops, a, b, hunk.0, hunk.1)
+            i = hunk.1
+        }
+    }
+    if old != new && out == "--- $path\n+++ $path\n" {
+        out.push("@@ -1 +1 @@\n")
+        out.push("-$old\n")
+        out.push("+$new\n")
+    }
+    out
+}
+
+priv fn is_blank(src: str) -> bool {
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src.byte(i)
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' && b != 0x0B && b != 0x0C {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn has_error_token(cst: Cst) -> bool {
+    for t in cst.tokens {
+        if t.kind.is_error() { return true }
+    }
+    false
+}
+
+priv fn print_cst(src: str, dialect: Dialect, opts: FormatOptions, cst: Cst) -> str {
+    let meta = annotate(cst, src)
+    let w = Writer {
+        out: "",
+        indent: 0,
+        indent_width: opts.indent_width,
+        at_line_start: true,
+        after_line_comment: false,
+        last_kind: .None,
+        last_text: "",
+        last_unary: false,
+        emitted: false,
+        line_fresh: true,
+        query_indent: 0,
+        insert_cols: false,
+        create_cols: false,
+    }
+    let i: u64 = 0
+    let n = cst.tokens.len()
+    while i < n {
+        if meta.get_view(i) is .Some(m) {
+            if m.in_error && m.error_first.to_u64() == i {
+                emit_error_verbatim(mut w, src, cst, m.error_first, m.error_last)
+                i = m.error_last.to_u64() + 1
+            } else if m.in_error {
+                i += 1
+            } else {
+                emit_token(mut w, src, dialect, opts, cst, meta, i)
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    finish_output(w.out, opts)
+}
+
+priv fn finish_output(raw: str, opts: FormatOptions) -> str {
+    let trimmed = strip_trailing_ws_lines(raw)
+    if only_newlines(trimmed) { return "" }
+    if opts.trailing_newline {
+        if trimmed.ends_with("\n") { trimmed } else {
+            let out = trimmed.clone()
+            out.push("\n")
+            out
+        }
+    } else {
+        strip_final_newlines(trimmed)
+    }
+}
+
+priv fn only_newlines(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != '\n' { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn strip_trailing_ws_lines(s: str) -> str {
+    let out = ""
+    let line = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\n' {
+            out.push(rstrip_spaces(line))
+            out.push("\n")
+            line = ""
+            i += 1
+        } else {
+            let w = utf8_width_fmt(s, i)
+            line.push(s[i..i + w])
+            i += if w == 0 { 1 } else { w }
+        }
+    }
+    if !line.is_empty() {
+        out.push(rstrip_spaces(line))
+    }
+    out
+}
+
+priv fn rstrip_spaces(s: str) -> str {
+    let n = s.len()
+    let end = n
+    while end > 0 {
+        let b = s.byte(end - 1)
+        if b == ' ' || b == '\t' { end -= 1 } else { break }
+    }
+    if end == n { s.clone() } else { s[..end].clone() }
+}
+
+priv fn strip_final_newlines(s: str) -> str {
+    let n = s.len()
+    let end = n
+    while end > 0 && (s.byte(end - 1) == '\n' || s.byte(end - 1) == '\r') { end -= 1 }
+    if end == n { s.clone() } else { s[..end].clone() }
+}
+
+priv fn utf8_width_fmt(src: str, i: u64) -> u64 {
+    let n = src.len()
+    if i >= n { return 0 }
+    if !src.is_char_boundary(i) {
+        let j = i + 1
+        while j < n && !src.is_char_boundary(j) { j += 1 }
+        return j - i
+    }
+    let b = src.byte(i)
+    let w: u64 = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+    if i + w > n { n - i } else { w }
+}
+
+priv fn empty_meta() -> TokMeta {
+    TokMeta {
+        parent: .File,
+        in_ident: false,
+        in_type: false,
+        in_call: false,
+        in_insert: false,
+        in_create: false,
+        in_error: false,
+        error_first: 0,
+        error_last: 0,
+        clause_break: false,
+        join_break: false,
+        item_break: false,
+        set_break: false,
+        case_break: false,
+        when_break: false,
+        else_break: false,
+        end_break: false,
+        stmt_break: false,
+        jinja_line: false,
+        subquery_open: false,
+        subquery_close: false,
+        cte_open: false,
+        cte_close: false,
+        and_break: false,
+    }
+}
+
+priv fn annotate(cst: Cst, src: str) -> Vec<TokMeta> {
+    let meta: Vec<TokMeta> = []
+    for _t in cst.tokens {
+        meta.push(empty_meta())
+    }
+    walk_annotate(cst, src, mut meta)
+    mark_breaks(cst, src, mut meta)
+    mark_and_or(cst, src, mut meta)
+    mark_set_ops(cst, src, mut meta)
+    meta
+}
+
+priv fn walk_annotate(cst: Cst, src: str, mut meta: Vec<TokMeta>) {
+    let nodes: Vec<u32> = []
+    let child_i: Vec<u32> = []
+    let parents: Vec<NodeKind> = []
+    let ident: Vec<bool> = []
+    let typed: Vec<bool> = []
+    let call: Vec<bool> = []
+    let insert: Vec<bool> = []
+    let create: Vec<bool> = []
+    let error: Vec<bool> = []
+    let err_first: Vec<u32> = []
+    let err_last: Vec<u32> = []
+    nodes.push(cst.root)
+    child_i.push(0)
+    parents.push(.File)
+    ident.push(false)
+    typed.push(false)
+    call.push(false)
+    insert.push(false)
+    create.push(false)
+    error.push(false)
+    err_first.push(0)
+    err_last.push(0)
+    let guard: u64 = 0
+    let limit = cst.children.len() + cst.nodes.len() + 1
+    while !nodes.is_empty() && guard < limit * 4 + 8 {
+        let top = nodes.len() - 1
+        let nidx = nodes.get_cloned(top) ?? 0
+        let i = child_i.get_cloned(top) ?? 0
+        if cst.nodes.get_cloned(nidx.to_u64()) is .Some(node) {
+            if i == 0 {
+                let range = node_token_range(cst, nidx)
+                if node.kind is .ErrorNode {
+                    let _ = error.pop() ?? false
+                    error.push(true)
+                    let _ = err_first.pop() ?? 0
+                    err_first.push(range.0)
+                    let _ = err_last.pop() ?? 0
+                    err_last.push(range.1)
+                }
+                let now_ident = (ident.get_cloned(top) ?? false) || node.kind is .IdentExpr || node.kind is .PathExpr
+                let _ = ident.pop() ?? false
+                ident.push(now_ident)
+                let now_type = (typed.get_cloned(top) ?? false) || node.kind is .TypeName
+                let _ = typed.pop() ?? false
+                typed.push(now_type)
+                let now_call = (call.get_cloned(top) ?? false) || node.kind is .CallExpr || node.kind is .CastExpr
+                let _ = call.pop() ?? false
+                call.push(now_call)
+                let now_insert = (insert.get_cloned(top) ?? false) || node.kind is .InsertStmt
+                let _ = insert.pop() ?? false
+                insert.push(now_insert)
+                let now_create = (create.get_cloned(top) ?? false) || node.kind is .CreateStmt
+                let _ = create.pop() ?? false
+                create.push(now_create)
+                let _ = parents.pop() ?? .File
+                parents.push(node.kind)
+            }
+            if i >= node.child_len {
+                let _ = nodes.pop() ?? 0
+                let _ = child_i.pop() ?? 0
+                let _ = parents.pop() ?? .File
+                let _ = ident.pop() ?? false
+                let _ = typed.pop() ?? false
+                let _ = call.pop() ?? false
+                let _ = insert.pop() ?? false
+                let _ = create.pop() ?? false
+                let _ = error.pop() ?? false
+                let _ = err_first.pop() ?? 0
+                let _ = err_last.pop() ?? 0
+            } else {
+                let _ = child_i.pop() ?? 0
+                child_i.push(i + 1)
+                let at = node.child_start.to_u64() + i.to_u64()
+                if cst.children.get_cloned(at) is .Some(child) {
+                    match child {
+                        .Token(t) => {
+                            apply_token_meta(mut meta, t, parents.get_cloned(top) ?? node.kind, ident.get_cloned(top) ?? false, typed.get_cloned(top) ?? false, call.get_cloned(top) ?? false, insert.get_cloned(top) ?? false, create.get_cloned(top) ?? false, error.get_cloned(top) ?? false, err_first.get_cloned(top) ?? 0, err_last.get_cloned(top) ?? 0)
+                        },
+                        .Node(n) => {
+                            nodes.push(n)
+                            child_i.push(0)
+                            parents.push(parents.get_cloned(top) ?? .File)
+                            ident.push(ident.get_cloned(top) ?? false)
+                            typed.push(typed.get_cloned(top) ?? false)
+                            call.push(call.get_cloned(top) ?? false)
+                            insert.push(insert.get_cloned(top) ?? false)
+                            create.push(create.get_cloned(top) ?? false)
+                            error.push(error.get_cloned(top) ?? false)
+                            err_first.push(err_first.get_cloned(top) ?? 0)
+                            err_last.push(err_last.get_cloned(top) ?? 0)
+                        },
+                    }
+                }
+            }
+        } else {
+            let _ = nodes.pop() ?? 0
+            let _ = child_i.pop() ?? 0
+            let _ = parents.pop() ?? .File
+            let _ = ident.pop() ?? false
+            let _ = typed.pop() ?? false
+            let _ = call.pop() ?? false
+            let _ = insert.pop() ?? false
+            let _ = create.pop() ?? false
+            let _ = error.pop() ?? false
+            let _ = err_first.pop() ?? 0
+            let _ = err_last.pop() ?? 0
+        }
+        guard += 1
+    }
+    let _ = src
+}
+
+priv fn apply_token_meta(mut meta: Vec<TokMeta>, t: u32, parent: NodeKind, in_ident: bool, in_type: bool, in_call: bool, in_insert: bool, in_create: bool, in_error: bool, error_first: u32, error_last: u32) {
+    if meta.get_cloned(t.to_u64()) is .Some(old) {
+        let next = TokMeta {
+            parent,
+            in_ident,
+            in_type,
+            in_call,
+            in_insert,
+            in_create,
+            in_error,
+            error_first,
+            error_last,
+            clause_break: old.clause_break,
+            join_break: old.join_break,
+            item_break: old.item_break,
+            set_break: old.set_break,
+            case_break: old.case_break,
+            when_break: old.when_break,
+            else_break: old.else_break,
+            end_break: old.end_break,
+            stmt_break: old.stmt_break,
+            jinja_line: old.jinja_line,
+            subquery_open: old.subquery_open,
+            subquery_close: old.subquery_close,
+            cte_open: old.cte_open,
+            cte_close: old.cte_close,
+            and_break: old.and_break,
+        }
+        meta.set(t.to_u64(), next) ?? ()
+    }
+}
+
+priv fn node_token_range(cst: Cst, root: u32) -> (u32, u32) {
+    let first: Option<u32> = .None
+    let last: u32 = 0
+    let nodes: Vec<u32> = []
+    let child_i: Vec<u32> = []
+    nodes.push(root)
+    child_i.push(0)
+    let guard: u64 = 0
+    let limit = cst.children.len() + cst.nodes.len() + 1
+    while !nodes.is_empty() && guard < limit * 4 + 8 {
+        let top = nodes.len() - 1
+        let nidx = nodes.get_cloned(top) ?? 0
+        let i = child_i.get_cloned(top) ?? 0
+        if cst.nodes.get_cloned(nidx.to_u64()) is .Some(node) {
+            if i >= node.child_len {
+                let _ = nodes.pop() ?? 0
+                let _ = child_i.pop() ?? 0
+            } else {
+                let _ = child_i.pop() ?? 0
+                child_i.push(i + 1)
+                let at = node.child_start.to_u64() + i.to_u64()
+                if cst.children.get_cloned(at) is .Some(child) {
+                    match child {
+                        .Token(t) => {
+                            if first is .None { first = .Some(t) }
+                            last = t
+                        },
+                        .Node(n) => {
+                            nodes.push(n)
+                            child_i.push(0)
+                        },
+                    }
+                }
+            }
+        } else {
+            let _ = nodes.pop() ?? 0
+            let _ = child_i.pop() ?? 0
+        }
+        guard += 1
+    }
+    (first ?? 0, last)
+}
+
+priv fn mark_breaks(cst: Cst, src: str, mut meta: Vec<TokMeta>) {
+    mark_node_breaks(cst, src, mut meta, cst.root, false)
+}
+
+priv fn mark_node_breaks(cst: Cst, src: str, mut meta: Vec<TokMeta>, root: u32, multiline_select: bool) {
+    let nodes: Vec<u32> = []
+    let child_i: Vec<u32> = []
+    let multi: Vec<bool> = []
+    nodes.push(root)
+    child_i.push(0)
+    multi.push(multiline_select)
+    let guard: u64 = 0
+    let limit = cst.children.len() + cst.nodes.len() + 1
+    while !nodes.is_empty() && guard < limit * 4 + 8 {
+        let top = nodes.len() - 1
+        let nidx = nodes.get_cloned(top) ?? 0
+        let i = child_i.get_cloned(top) ?? 0
+        if cst.nodes.get_cloned(nidx.to_u64()) is .Some(node) {
+            let now_multi = if node.kind is .SelectClause {
+                select_is_multiline(cst, nidx)
+            } else {
+                multi.get_cloned(top) ?? false
+            }
+            if i == 0 {
+                let _ = multi.pop() ?? false
+                multi.push(now_multi)
+                mark_node_start(cst, src, mut meta, nidx, node, now_multi)
+            }
+            if i >= node.child_len {
+                mark_node_end(cst, mut meta, nidx, node)
+                let _ = nodes.pop() ?? 0
+                let _ = child_i.pop() ?? 0
+                let _ = multi.pop() ?? false
+            } else {
+                let _ = child_i.pop() ?? 0
+                child_i.push(i + 1)
+                let at = node.child_start.to_u64() + i.to_u64()
+                if cst.children.get_cloned(at) is .Some(child) {
+                    if child is .Node(n) {
+                        nodes.push(n)
+                        child_i.push(0)
+                        multi.push(now_multi)
+                    }
+                }
+            }
+        } else {
+            let _ = nodes.pop() ?? 0
+            let _ = child_i.pop() ?? 0
+            let _ = multi.pop() ?? false
+        }
+        guard += 1
+    }
+}
+
+priv fn select_is_multiline(cst: Cst, nidx: u32) -> bool {
+    count_child_kind(cst, nidx, .SelectItem) > 1
+}
+
+priv fn count_child_kind(cst: Cst, nidx: u32, kind: NodeKind) -> u64 {
+    let n: u64 = 0
+    if cst.nodes.get_cloned(nidx.to_u64()) is .Some(node) {
+        let i: u32 = 0
+        while i < node.child_len {
+            let at = node.child_start.to_u64() + i.to_u64()
+            if cst.children.get_cloned(at) is .Some(ch) {
+                if ch is .Node(k) {
+                    if cst.nodes.get_cloned(k.to_u64()) is .Some(child) {
+                        if child.kind == kind { n += 1 }
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    n
+}
+
+priv fn first_sig_token(cst: Cst, nidx: u32) -> Option<u32> {
+    let range = node_token_range(cst, nidx)
+    let i = range.0.to_u64()
+    let last = range.1.to_u64()
+    while i <= last && i < cst.tokens.len() {
+        if cst.tokens.get_cloned(i) is .Some(t) {
+            if t.kind is .Whitespace || t.kind is .Newline {
+                i += 1
+            } else {
+                return .Some(i.to_u32())
+            }
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn last_sig_token(cst: Cst, nidx: u32) -> Option<u32> {
+    let range = node_token_range(cst, nidx)
+    if range.1.to_u64() >= cst.tokens.len() { return .None }
+    let i = range.1.to_u64()
+    let first = range.0.to_u64()
+    loop (j: u64 = i) {
+        if cst.tokens.get_cloned(j) is .Some(t) {
+            if t.kind is .Whitespace || t.kind is .Newline {
+                if j == first { break .None }
+                continue(j - 1)
+            } else {
+                break .Some(j.to_u32())
+            }
+        } else {
+            break .None
+        }
+    }
+}
+
+priv fn mark_node_start(cst: Cst, src: str, mut meta: Vec<TokMeta>, nidx: u32, node: CstNode, multiline_select: bool) {
+    if first_sig_token(cst, nidx) is .Some(ti) {
+        if meta.get_cloned(ti.to_u64()) is .Some(old) {
+            let clause = is_clause_kind(node.kind)
+            let join = node.kind is .JoinClause
+            let item = node.kind is .SelectItem && multiline_select
+            let setb = node.kind is .SetOpStmt && is_set_token(cst, src, ti)
+            let caseb = node.kind is .CaseExpr
+            let whenb = node.kind is .WhenBranch
+            let stmt = node.kind is .Statement
+            let jinja = node.kind is .JinjaNode && is_jinja_line_token(cst, ti)
+            let cte_open = false
+            let sub_open_here = false
+            let andb = is_and_or_token(cst, src, ti) && in_bool_clause(old.parent)
+            let next = TokMeta {
+                parent: old.parent,
+                in_ident: old.in_ident,
+                in_type: old.in_type,
+                in_call: old.in_call,
+                in_insert: old.in_insert,
+                in_create: old.in_create,
+                in_error: old.in_error,
+                error_first: old.error_first,
+                error_last: old.error_last,
+                clause_break: old.clause_break || clause,
+                join_break: old.join_break || join,
+                item_break: old.item_break || item,
+                set_break: old.set_break || setb,
+                case_break: old.case_break || caseb,
+                when_break: old.when_break || whenb,
+                else_break: old.else_break,
+                end_break: old.end_break,
+                stmt_break: old.stmt_break || stmt,
+                jinja_line: old.jinja_line || jinja,
+                subquery_open: old.subquery_open || sub_open_here,
+                subquery_close: old.subquery_close,
+                cte_open: old.cte_open || cte_open,
+                cte_close: old.cte_close,
+                and_break: old.and_break || andb,
+            }
+            meta.set(ti.to_u64(), next) ?? ()
+        }
+        if node.kind is .CaseExpr {
+            mark_case_words(cst, src, mut meta, nidx)
+        }
+    }
+    if node.kind is .Cte || node.kind is .SubqueryExpr {
+        mark_paren_group(cst, mut meta, nidx, node.kind is .Cte)
+    }
+}
+
+priv fn mark_node_end(cst: Cst, mut meta: Vec<TokMeta>, nidx: u32, node: CstNode) {
+    if last_sig_token(cst, nidx) is .Some(ti) {
+        if meta.get_cloned(ti.to_u64()) is .Some(old) {
+            let next = TokMeta {
+                parent: old.parent,
+                in_ident: old.in_ident,
+                in_type: old.in_type,
+                in_call: old.in_call,
+                in_insert: old.in_insert,
+                in_create: old.in_create,
+                in_error: old.in_error,
+                error_first: old.error_first,
+                error_last: old.error_last,
+                clause_break: old.clause_break,
+                join_break: old.join_break,
+                item_break: old.item_break,
+                set_break: old.set_break,
+                case_break: old.case_break,
+                when_break: old.when_break,
+                else_break: old.else_break,
+                end_break: old.end_break,
+                stmt_break: old.stmt_break,
+                jinja_line: old.jinja_line,
+                subquery_open: old.subquery_open,
+                subquery_close: old.subquery_close,
+                cte_open: old.cte_open,
+                cte_close: old.cte_close,
+                and_break: old.and_break,
+            }
+            meta.set(ti.to_u64(), next) ?? ()
+        }
+    }
+}
+
+priv fn mark_paren_group(cst: Cst, mut meta: Vec<TokMeta>, nidx: u32, is_cte: bool) {
+    let range = node_token_range(cst, nidx)
+    let open: Option<u32> = .None
+    let close: Option<u32> = .None
+    let i = range.0.to_u64()
+    while i <= range.1.to_u64() && i < cst.tokens.len() {
+        if cst.tokens.get_cloned(i) is .Some(t) {
+            if t.kind is .LParen && open is .None { open = .Some(i.to_u32()) }
+            if t.kind is .RParen { close = .Some(i.to_u32()) }
+        }
+        i += 1
+    }
+    if open is .Some(oi) {
+        if meta.get_cloned(oi.to_u64()) is .Some(old) {
+            let next = TokMeta {
+                parent: old.parent,
+                in_ident: old.in_ident,
+                in_type: old.in_type,
+                in_call: old.in_call,
+                in_insert: old.in_insert,
+                in_create: old.in_create,
+                in_error: old.in_error,
+                error_first: old.error_first,
+                error_last: old.error_last,
+                clause_break: old.clause_break,
+                join_break: old.join_break,
+                item_break: old.item_break,
+                set_break: old.set_break,
+                case_break: old.case_break,
+                when_break: old.when_break,
+                else_break: old.else_break,
+                end_break: old.end_break,
+                stmt_break: old.stmt_break,
+                jinja_line: old.jinja_line,
+                subquery_open: old.subquery_open || !is_cte,
+                subquery_close: old.subquery_close,
+                cte_open: old.cte_open || is_cte,
+                cte_close: old.cte_close,
+                and_break: old.and_break,
+            }
+            meta.set(oi.to_u64(), next) ?? ()
+        }
+    }
+    if close is .Some(ci) {
+        if meta.get_cloned(ci.to_u64()) is .Some(old) {
+            let next = TokMeta {
+                parent: old.parent,
+                in_ident: old.in_ident,
+                in_type: old.in_type,
+                in_call: old.in_call,
+                in_insert: old.in_insert,
+                in_create: old.in_create,
+                in_error: old.in_error,
+                error_first: old.error_first,
+                error_last: old.error_last,
+                clause_break: old.clause_break,
+                join_break: old.join_break,
+                item_break: old.item_break,
+                set_break: old.set_break,
+                case_break: old.case_break,
+                when_break: old.when_break,
+                else_break: old.else_break,
+                end_break: old.end_break,
+                stmt_break: old.stmt_break,
+                jinja_line: old.jinja_line,
+                subquery_open: old.subquery_open,
+                subquery_close: old.subquery_close || !is_cte,
+                cte_open: old.cte_open,
+                cte_close: old.cte_close || is_cte,
+                and_break: old.and_break,
+            }
+            meta.set(ci.to_u64(), next) ?? ()
+        }
+    }
+}
+
+priv fn mark_case_words(cst: Cst, src: str, mut meta: Vec<TokMeta>, nidx: u32) {
+    let range = node_token_range(cst, nidx)
+    let i = range.0.to_u64()
+    while i <= range.1.to_u64() && i < cst.tokens.len() {
+        if cst.tokens.get_cloned(i) is .Some(t) {
+            if t.kind is .Word {
+                let text = token_text(src, t)
+                if std.text.eq_ignore_ascii_case(text, "ELSE") || std.text.eq_ignore_ascii_case(text, "END") {
+                    if meta.get_cloned(i) is .Some(old) {
+                        let next = TokMeta {
+                            parent: old.parent,
+                            in_ident: old.in_ident,
+                            in_type: old.in_type,
+                            in_call: old.in_call,
+                            in_insert: old.in_insert,
+                            in_create: old.in_create,
+                            in_error: old.in_error,
+                            error_first: old.error_first,
+                            error_last: old.error_last,
+                            clause_break: old.clause_break,
+                            join_break: old.join_break,
+                            item_break: old.item_break,
+                            set_break: old.set_break,
+                            case_break: old.case_break,
+                            when_break: old.when_break,
+                            else_break: old.else_break || std.text.eq_ignore_ascii_case(text, "ELSE"),
+                            end_break: old.end_break || std.text.eq_ignore_ascii_case(text, "END"),
+                            stmt_break: old.stmt_break,
+                            jinja_line: old.jinja_line,
+                            subquery_open: old.subquery_open,
+                            subquery_close: old.subquery_close,
+                            cte_open: old.cte_open,
+                            cte_close: old.cte_close,
+                            and_break: old.and_break,
+                        }
+                        meta.set(i, next) ?? ()
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn is_clause_kind(kind: NodeKind) -> bool {
+    match kind {
+        .WithClause => true,
+        .SelectClause => true,
+        .FromClause => true,
+        .WhereClause => true,
+        .GroupByClause => true,
+        .HavingClause => true,
+        .QualifyClause => true,
+        .WindowClause => true,
+        .OrderByClause => true,
+        .LimitClause => true,
+        .OrderItem => false,
+        .ReturningClause => true,
+        .OnConflictClause => true,
+        .File => false,
+        .Statement => false,
+        .ErrorNode => false,
+        .Cte => false,
+        .SelectStmt => false,
+        .SetOpStmt => false,
+        .CreateStmt => false,
+        .InsertStmt => false,
+        .UpdateStmt => false,
+        .DeleteStmt => false,
+        .JinjaNode => false,
+        .SelectItem => false,
+        .Alias => false,
+        .TableRef => false,
+        .JoinClause => false,
+        .BinaryExpr => false,
+        .UnaryExpr => false,
+        .CallExpr => false,
+        .CastExpr => false,
+        .CaseExpr => false,
+        .WhenBranch => false,
+        .ParenExpr => false,
+        .SubqueryExpr => false,
+        .WindowSpec => false,
+        .PathExpr => false,
+        .IndexExpr => false,
+        .StarExpr => false,
+        .LiteralExpr => false,
+        .IdentExpr => false,
+        .ParamExpr => false,
+        .TypeName => false,
+        .ArgList => false,
+    }
+}
+
+priv fn in_bool_clause(kind: NodeKind) -> bool {
+    match kind {
+        .WhereClause => true,
+        .HavingClause => true,
+        .QualifyClause => true,
+        .BinaryExpr => true,
+        .JoinClause => true,
+        .File => false,
+        .Statement => false,
+        .ErrorNode => false,
+        .WithClause => false,
+        .Cte => false,
+        .SelectStmt => false,
+        .SetOpStmt => false,
+        .CreateStmt => false,
+        .InsertStmt => false,
+        .UpdateStmt => false,
+        .DeleteStmt => false,
+        .JinjaNode => false,
+        .SelectClause => false,
+        .SelectItem => false,
+        .Alias => false,
+        .FromClause => false,
+        .TableRef => false,
+        .GroupByClause => false,
+        .WindowClause => false,
+        .OrderByClause => false,
+        .OrderItem => false,
+        .LimitClause => false,
+        .ReturningClause => false,
+        .OnConflictClause => false,
+        .UnaryExpr => false,
+        .CallExpr => false,
+        .CastExpr => false,
+        .CaseExpr => false,
+        .WhenBranch => false,
+        .ParenExpr => false,
+        .SubqueryExpr => false,
+        .WindowSpec => false,
+        .PathExpr => false,
+        .IndexExpr => false,
+        .StarExpr => false,
+        .LiteralExpr => false,
+        .IdentExpr => false,
+        .ParamExpr => false,
+        .TypeName => false,
+        .ArgList => false,
+    }
+}
+
+priv fn is_set_token(cst: Cst, src: str, ti: u32) -> bool {
+    if cst.tokens.get_cloned(ti.to_u64()) is .Some(t) {
+        if t.kind is .Word {
+            let s = token_text(src, t)
+            return std.text.eq_ignore_ascii_case(s, "UNION") || std.text.eq_ignore_ascii_case(s, "INTERSECT") || std.text.eq_ignore_ascii_case(s, "EXCEPT")
+        }
+    }
+    false
+}
+
+priv fn is_jinja_line_token(cst: Cst, ti: u32) -> bool {
+    if cst.tokens.get_cloned(ti.to_u64()) is .Some(t) {
+        t.kind is .JinjaStmt || t.kind is .JinjaComment
+    } else {
+        false
+    }
+}
+
+priv fn mark_set_ops(cst: Cst, src: str, mut meta: Vec<TokMeta>) {
+    let i: u64 = 0
+    while i < cst.tokens.len() {
+        if is_set_token(cst, src, i.to_u32()) {
+            let next_i = next_sig_index(cst, i + 1)
+            let except_list = next_i < cst.tokens.len() && (cst.tokens.get_cloned(next_i) is .Some(t) && t.kind is .LParen)
+            if !except_list {
+                if meta.get_cloned(i) is .Some(old) {
+                    if !old.in_error {
+                        let next = TokMeta {
+                            parent: old.parent,
+                            in_ident: old.in_ident,
+                            in_type: old.in_type,
+                            in_call: old.in_call,
+                            in_insert: old.in_insert,
+                            in_create: old.in_create,
+                            in_error: old.in_error,
+                            error_first: old.error_first,
+                            error_last: old.error_last,
+                            clause_break: old.clause_break,
+                            join_break: old.join_break,
+                            item_break: old.item_break,
+                            set_break: true,
+                            case_break: old.case_break,
+                            when_break: old.when_break,
+                            else_break: old.else_break,
+                            end_break: old.end_break,
+                            stmt_break: old.stmt_break,
+                            jinja_line: old.jinja_line,
+                            subquery_open: old.subquery_open,
+                            subquery_close: old.subquery_close,
+                            cte_open: old.cte_open,
+                            cte_close: old.cte_close,
+                            and_break: old.and_break,
+                        }
+                        meta.set(i, next) ?? ()
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn next_sig_index(cst: Cst, start: u64) -> u64 {
+    let i = start
+    while i < cst.tokens.len() {
+        if cst.tokens.get_cloned(i) is .Some(t) {
+            if t.kind is .Whitespace || t.kind is .Newline { i += 1 } else { return i }
+        } else {
+            return i
+        }
+    }
+    i
+}
+
+priv fn mark_and_or(cst: Cst, src: str, mut meta: Vec<TokMeta>) {
+    let i: u64 = 0
+    while i < cst.tokens.len() {
+        if is_and_or_token(cst, src, i.to_u32()) {
+            if meta.get_cloned(i) is .Some(old) {
+                if in_bool_clause(old.parent) || old.parent is .WhereClause || old.parent is .HavingClause || old.parent is .QualifyClause {
+                    let next = TokMeta {
+                        parent: old.parent,
+                        in_ident: old.in_ident,
+                        in_type: old.in_type,
+                        in_call: old.in_call,
+                        in_insert: old.in_insert,
+                        in_create: old.in_create,
+                        in_error: old.in_error,
+                        error_first: old.error_first,
+                        error_last: old.error_last,
+                        clause_break: old.clause_break,
+                        join_break: old.join_break,
+                        item_break: old.item_break,
+                        set_break: old.set_break,
+                        case_break: old.case_break,
+                        when_break: old.when_break,
+                        else_break: old.else_break,
+                        end_break: old.end_break,
+                        stmt_break: old.stmt_break,
+                        jinja_line: old.jinja_line,
+                        subquery_open: old.subquery_open,
+                        subquery_close: old.subquery_close,
+                        cte_open: old.cte_open,
+                        cte_close: old.cte_close,
+                        and_break: true,
+                    }
+                    meta.set(i, next) ?? ()
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn is_and_or_token(cst: Cst, src: str, ti: u32) -> bool {
+    if cst.tokens.get_cloned(ti.to_u64()) is .Some(t) {
+        if t.kind is .Word {
+            let s = token_text(src, t)
+            return std.text.eq_ignore_ascii_case(s, "AND") || std.text.eq_ignore_ascii_case(s, "OR")
+        }
+    }
+    false
+}
+
+priv fn emit_error_verbatim(mut w: Writer, src: str, cst: Cst, first: u32, last: u32) {
+    if first.to_u64() >= cst.tokens.len() || last.to_u64() >= cst.tokens.len() { return }
+    let a = cst.tokens[first.to_u64()].span.start.to_u64()
+    let last_tok = cst.tokens[last.to_u64()]
+    let b = last_tok.span.start.to_u64() + last_tok.span.len.to_u64()
+    if a > src.len() || b > src.len() || b < a { return }
+    let text = src[a..b]
+    if w.emitted && !w.at_line_start && !text.starts_with(" ") && !text.starts_with("\n") && !text.starts_with("\r") {
+        ensure_space(mut w)
+    }
+    w.out.push(text)
+    w.emitted = true
+    w.after_line_comment = false
+    w.at_line_start = text.ends_with("\n") || text.ends_with("\r")
+    w.line_fresh = w.at_line_start
+    w.last_kind = .Some(last_tok.kind)
+    w.last_text = token_text(src, last_tok).to_owned()
+    w.last_unary = false
+}
+
+priv fn emit_token(mut w: Writer, src: str, dialect: Dialect, opts: FormatOptions, cst: Cst, meta: Vec<TokMeta>, i: u64) {
+    if cst.tokens.get_cloned(i) is .Some(tok) {
+        let m = meta.get_view(i) ?? empty_meta()
+        if !(tok.kind is .Whitespace) && !(tok.kind is .Newline) {
+            apply_layout_before(mut w, m, owned_token(src, tok))
+        }
+        match tok.kind {
+            .Whitespace => {},
+            .Newline => {},
+            .LineComment => emit_line_comment(mut w, owned_token(src, tok)),
+            .BlockComment => emit_block_comment(mut w, owned_token(src, tok)),
+            .UnterminatedComment => emit_block_comment(mut w, owned_token(src, tok)),
+            .JinjaExpr => emit_plain(mut w, tok.kind, owned_token(src, tok), false, false),
+            .JinjaStmt => emit_jinja_line(mut w, tok.kind, owned_token(src, tok)),
+            .JinjaComment => emit_jinja_line(mut w, tok.kind, owned_token(src, tok)),
+            .UnterminatedJinja => emit_plain(mut w, tok.kind, owned_token(src, tok), false, false),
+            .Word => emit_word(mut w, src, dialect, opts, cst, meta, i, tok, m),
+            .QuotedIdent => emit_plain(mut w, tok.kind, owned_token(src, tok), false, false),
+            .StringLiteral => emit_plain(mut w, tok.kind, owned_token(src, tok), false, false),
+            .NumberLiteral => emit_plain(mut w, tok.kind, owned_token(src, tok), false, false),
+            .Param => emit_plain(mut w, tok.kind, owned_token(src, tok), false, false),
+            .LParen => emit_open(mut w, tok.kind, "(", m),
+            .RParen => emit_close(mut w, tok.kind, ")", m),
+            .LBracket => emit_plain(mut w, tok.kind, "[", false, true),
+            .RBracket => emit_plain(mut w, tok.kind, "]", true, false),
+            .LBrace => emit_plain(mut w, tok.kind, "{", false, false),
+            .RBrace => emit_plain(mut w, tok.kind, "}", true, false),
+            .Comma => emit_comma(mut w, m),
+            .Semi => emit_semi(mut w),
+            .Dot => emit_plain(mut w, tok.kind, ".", true, true),
+            .Colon => emit_plain(mut w, tok.kind, ":", true, true),
+            .ColonColon => emit_plain(mut w, tok.kind, "::", true, true),
+            .ColonEq => emit_op(mut w, tok.kind, ":="),
+            .Arrow => emit_plain(mut w, tok.kind, "->", true, true),
+            .Arrow2 => emit_plain(mut w, tok.kind, "->>", true, true),
+            .HashArrow => emit_plain(mut w, tok.kind, "#>", true, true),
+            .HashArrow2 => emit_plain(mut w, tok.kind, "#>>", true, true),
+            .FatArrow => emit_op(mut w, tok.kind, "=>"),
+            .Concat => emit_op(mut w, tok.kind, "||"),
+            .Eq => emit_op(mut w, tok.kind, "="),
+            .NotEq => emit_op(mut w, tok.kind, "!="),
+            .LtGt => emit_op(mut w, tok.kind, "<>"),
+            .Lt => emit_angle(mut w, dialect, tok.kind, "<", m),
+            .LtEq => emit_op(mut w, tok.kind, "<="),
+            .Gt => emit_angle(mut w, dialect, tok.kind, ">", m),
+            .GtEq => emit_op(mut w, tok.kind, ">="),
+            .Plus => emit_plus_minus(mut w, tok.kind, "+", cst, meta, i),
+            .Minus => emit_plus_minus(mut w, tok.kind, "-", cst, meta, i),
+            .Star => emit_star(mut w, cst, i),
+            .Slash => emit_op(mut w, tok.kind, "/"),
+            .Percent => emit_op(mut w, tok.kind, "%"),
+            .Caret => emit_op(mut w, tok.kind, "^"),
+            .Tilde => emit_op(mut w, tok.kind, "~"),
+            .NotTilde => emit_op(mut w, tok.kind, "!~"),
+            .TildeStar => emit_op(mut w, tok.kind, "~*"),
+            .NotTildeStar => emit_op(mut w, tok.kind, "!~*"),
+            .AtGt => emit_op(mut w, tok.kind, "@>"),
+            .LtAt => emit_op(mut w, tok.kind, "<@"),
+            .Question => emit_op(mut w, tok.kind, "?"),
+            .QuestionAmp => emit_op(mut w, tok.kind, "?&"),
+            .QuestionPipe => emit_op(mut w, tok.kind, "?|"),
+            .Hash => emit_op(mut w, tok.kind, "#"),
+            .Amp => emit_op(mut w, tok.kind, "&"),
+            .Pipe => emit_op(mut w, tok.kind, "|"),
+            .LtLt => emit_op(mut w, tok.kind, "<<"),
+            .GtGt => emit_op(mut w, tok.kind, ">>"),
+            .Bang => emit_plain(mut w, tok.kind, "!", false, true),
+            .At => emit_plain(mut w, tok.kind, "@", false, true),
+            .UnterminatedString => emit_plain(mut w, tok.kind, owned_token(src, tok), false, false),
+            .Unknown => emit_plain(mut w, tok.kind, owned_token(src, tok), false, false),
+        }
+    }
+}
+
+priv fn owned_token(src: str, tok: Token) -> str {
+    token_text(src, tok).to_owned()
+}
+
+priv fn emit_word(mut w: Writer, src: str, dialect: Dialect, opts: FormatOptions, cst: Cst, meta: Vec<TokMeta>, i: u64, tok: Token, m: TokMeta) {
+    let raw = token_text(src, tok).to_owned()
+    let text = if opts.uppercase_keywords && !m.in_ident && is_sql_keyword(raw) {
+        std.text.ascii_upper_str(raw)
+    } else {
+        raw
+    }
+    let unary = false
+    emit_plain_body(mut w, .Word, text, false, false, unary)
+    if std.text.eq_ignore_ascii_case(text, "INSERT") { w.insert_cols = true }
+    if std.text.eq_ignore_ascii_case(text, "VALUES") || std.text.eq_ignore_ascii_case(text, "SELECT") || std.text.eq_ignore_ascii_case(text, "WITH") {
+        w.insert_cols = false
+    }
+    if std.text.eq_ignore_ascii_case(text, "TABLE") { w.create_cols = true }
+    if std.text.eq_ignore_ascii_case(text, "AS") { w.create_cols = false }
+    let _ = dialect
+    let _ = cst
+    let _ = meta
+    let _ = i
+}
+
+priv fn emit_plain(mut w: Writer, kind: TokenKind, text: str, tight_left: bool, tight_right: bool) {
+    emit_plain_body(mut w, kind, text, tight_left, tight_right, false)
+}
+
+priv fn emit_plain_body(mut w: Writer, kind: TokenKind, text: str, tight_left: bool, tight_right: bool, unary: bool) {
+    prepare_line(mut w)
+    if w.emitted && !w.at_line_start && !w.line_fresh && !tight_left && needs_space(w, kind, text) {
+        w.out.push(" ")
+    }
+    w.out.push(text)
+    w.emitted = true
+    w.at_line_start = false
+    w.line_fresh = false
+    w.after_line_comment = false
+    w.last_kind = .Some(kind)
+    w.last_text = text.clone()
+    w.last_unary = unary
+    let _ = tight_right
+}
+
+priv fn emit_op(mut w: Writer, kind: TokenKind, text: str) {
+    prepare_line(mut w)
+    if w.emitted && !w.at_line_start && !w.line_fresh { w.out.push(" ") }
+    w.out.push(text)
+    w.emitted = true
+    w.at_line_start = false
+    w.line_fresh = false
+    w.after_line_comment = false
+    w.last_kind = .Some(kind)
+    w.last_text = text.clone()
+    w.last_unary = false
+}
+
+priv fn emit_plus_minus(mut w: Writer, kind: TokenKind, text: str, cst: Cst, meta: Vec<TokMeta>, i: u64) {
+    let unary = is_unary_sign(w, cst, meta, i)
+    if unary {
+        emit_plain_body(mut w, kind, text, false, true, true)
+    } else {
+        emit_op(mut w, kind, text)
+    }
+}
+
+priv fn is_unary_sign(w: Writer, cst: Cst, meta: Vec<TokMeta>, i: u64) -> bool {
+    if !w.emitted || w.at_line_start { return true }
+    if w.last_unary { return true }
+    if w.last_kind is .Some(k) {
+        if is_operator_kind(k) || k is .LParen || k is .LBracket || k is .Comma || k is .Semi || k is .Eq {
+            return true
+        }
+        if k is .Word {
+            if is_sql_keyword(w.last_text) && !std.text.eq_ignore_ascii_case(w.last_text, "END") {
+                return true
+            }
+        }
+    }
+    if meta.get_view(i) is .Some(m) {
+        if m.parent is .UnaryExpr { return true }
+    }
+    let _ = cst
+    false
+}
+
+priv fn emit_star(mut w: Writer, cst: Cst, i: u64) {
+    let tight = w.last_kind is .Some(.LParen) || w.last_kind is .Some(.Dot)
+    if tight {
+        emit_plain(mut w, .Star, "*", true, true)
+    } else {
+        let prev_word = w.last_kind is .Some(.Word) || w.last_kind is .Some(.QuotedIdent)
+        if prev_word && w.last_text != "*" {
+            emit_plain(mut w, .Star, "*", false, false)
+        } else {
+            emit_op(mut w, .Star, "*")
+        }
+    }
+    let _ = cst
+    let _ = i
+}
+
+priv fn emit_angle(mut w: Writer, dialect: Dialect, kind: TokenKind, text: str, m: TokMeta) {
+    if dialect is .BigQuery && m.in_type {
+        emit_plain(mut w, kind, text, true, true)
+    } else {
+        emit_op(mut w, kind, text)
+    }
+}
+
+priv fn emit_comma(mut w: Writer, m: TokMeta) {
+    prepare_line(mut w)
+    w.out.push(",")
+    w.emitted = true
+    w.at_line_start = false
+    w.line_fresh = false
+    w.after_line_comment = false
+    w.last_kind = .Some(.Comma)
+    w.last_text = ","
+    w.last_unary = false
+    let _ = m
+}
+
+priv fn emit_semi(mut w: Writer) {
+    prepare_line(mut w)
+    w.out.push(";")
+    w.emitted = true
+    w.at_line_start = false
+    w.line_fresh = false
+    w.after_line_comment = false
+    w.last_kind = .Some(.Semi)
+    w.last_text = ";"
+    w.last_unary = false
+}
+
+priv fn paren_is_tight(w: Writer, m: TokMeta) -> bool {
+    if w.last_kind is .Some(.RParen) || w.last_kind is .Some(.RBracket) { return true }
+    if w.insert_cols || w.create_cols { return false }
+    if w.last_kind is .Some(.QuotedIdent) { return true }
+    if w.last_kind is .Some(.Word) {
+        if m.in_call || m.parent is .CastExpr || m.parent is .CallExpr { return true }
+        return false
+    }
+    false
+}
+
+priv fn emit_open(mut w: Writer, kind: TokenKind, text: str, m: TokMeta) {
+    if m.subquery_open || m.cte_open {
+        prepare_line(mut w)
+        if w.emitted && !w.at_line_start && !w.line_fresh && !paren_is_tight(w, m) { w.out.push(" ") }
+        w.out.push(text)
+        w.emitted = true
+        w.at_line_start = false
+        w.line_fresh = false
+        w.last_kind = .Some(kind)
+        w.last_text = text.clone()
+        w.last_unary = false
+        w.insert_cols = false
+        w.create_cols = false
+        w.query_indent += 1
+        w.indent = w.query_indent
+        force_newline(mut w)
+    } else {
+        let tight = paren_is_tight(w, m)
+        emit_plain(mut w, kind, text, tight, true)
+        w.insert_cols = false
+        w.create_cols = false
+    }
+}
+
+priv fn emit_close(mut w: Writer, kind: TokenKind, text: str, m: TokMeta) {
+    if m.subquery_close || m.cte_close {
+        if w.query_indent > 0 { w.query_indent -= 1 }
+        w.indent = w.query_indent
+        force_newline(mut w)
+        write_indent(mut w)
+        w.out.push(text)
+        w.emitted = true
+        w.at_line_start = false
+        w.line_fresh = false
+        w.after_line_comment = false
+        w.last_kind = .Some(kind)
+        w.last_text = text.clone()
+        w.last_unary = false
+    } else {
+        emit_plain(mut w, kind, text, true, false)
+    }
+}
+
+priv fn emit_line_comment(mut w: Writer, text: str) {
+    prepare_line(mut w)
+    if w.emitted && !w.at_line_start && !w.line_fresh { w.out.push(" ") }
+    if w.at_line_start { write_indent(mut w) }
+    w.out.push(text)
+    w.out.push("\n")
+    w.emitted = true
+    w.at_line_start = true
+    w.line_fresh = true
+    w.after_line_comment = true
+    w.last_kind = .Some(.LineComment)
+    w.last_text = text.clone()
+    w.last_unary = false
+}
+
+priv fn emit_block_comment(mut w: Writer, text: str) {
+    prepare_line(mut w)
+    if w.emitted && !w.at_line_start && !w.line_fresh { w.out.push(" ") }
+    if w.at_line_start { write_indent(mut w) }
+    w.out.push(text)
+    w.emitted = true
+    w.at_line_start = false
+    w.line_fresh = false
+    w.after_line_comment = false
+    w.last_kind = .Some(.BlockComment)
+    w.last_text = text.clone()
+    w.last_unary = false
+}
+
+priv fn emit_jinja_line(mut w: Writer, kind: TokenKind, text: str) {
+    if w.emitted { force_newline(mut w) }
+    write_indent(mut w)
+    w.out.push(text)
+    w.emitted = true
+    w.at_line_start = false
+    w.line_fresh = false
+    w.after_line_comment = false
+    w.last_kind = .Some(kind)
+    w.last_text = text.clone()
+    w.last_unary = false
+    force_newline(mut w)
+}
+
+priv fn apply_layout_before(mut w: Writer, m: TokMeta, text: str) {
+    if !w.emitted { return }
+    if m.stmt_break {
+        force_newline(mut w)
+        if w.last_kind is .Some(.Semi) { force_newline(mut w) }
+        w.query_indent = 0
+        w.indent = 0
+    }
+    if m.clause_break || m.join_break || m.set_break {
+        force_newline(mut w)
+        w.indent = w.query_indent
+    }
+    if m.case_break {
+        if !(w.last_kind is .Some(.Word) && std.text.eq_ignore_ascii_case(w.last_text, "SELECT")) {
+            force_newline(mut w)
+        }
+        w.indent = w.query_indent + 1
+    }
+    if m.item_break {
+        force_newline(mut w)
+        w.indent = w.query_indent + 1
+    }
+    if m.when_break || m.else_break {
+        force_newline(mut w)
+        w.indent = w.query_indent + 2
+    }
+    if m.end_break {
+        force_newline(mut w)
+        w.indent = w.query_indent + 1
+    }
+    if m.and_break && !std.text.eq_ignore_ascii_case(w.last_text, "BETWEEN") {
+        force_newline(mut w)
+        w.indent = w.query_indent + 1
+    }
+    if m.jinja_line {
+        force_newline(mut w)
+        w.indent = w.query_indent
+    }
+    let _ = text
+}
+
+priv fn prepare_line(mut w: Writer) {
+    if w.after_line_comment && !w.at_line_start {
+        force_newline(mut w)
+    }
+    if w.after_line_comment {
+        w.after_line_comment = false
+    }
+    if w.at_line_start && w.emitted {
+        write_indent(mut w)
+        w.at_line_start = false
+        w.line_fresh = true
+    }
+}
+
+priv fn force_newline(mut w: Writer) {
+    if !w.emitted { return }
+    if !w.out.ends_with("\n") {
+        w.out.push("\n")
+    }
+    w.at_line_start = true
+    w.line_fresh = true
+}
+
+priv fn write_indent(mut w: Writer) {
+    if w.indent_width == 0 || w.indent == 0 { return }
+    w.out.push(std.text.repeat(" ", w.indent * w.indent_width))
+}
+
+priv fn ensure_space(mut w: Writer) {
+    if w.emitted && !w.at_line_start && !w.out.ends_with(" ") && !w.out.ends_with("\n") {
+        w.out.push(" ")
+    }
+}
+
+priv fn needs_space(w: Writer, kind: TokenKind, text: str) -> bool {
+    if !w.emitted || w.at_line_start { return false }
+    if w.last_unary { return false }
+    if kind is .Comma || kind is .Semi || kind is .RParen || kind is .RBracket || kind is .Dot || kind is .Colon || kind is .ColonColon {
+        return false
+    }
+    if w.last_kind is .Some(prev) {
+        if prev is .LParen || prev is .LBracket || prev is .Dot || prev is .Colon || prev is .ColonColon || prev is .Arrow || prev is .Arrow2 || prev is .HashArrow || prev is .HashArrow2 {
+            return false
+        }
+        if prev is .At || prev is .Bang { return false }
+        if (prev is .Plus || prev is .Minus) && w.last_unary { return false }
+        if kind is .LBracket {
+            if prev is .Word || prev is .QuotedIdent || prev is .RParen || prev is .RBracket { return false }
+        }
+        if prev is .Comma { return true }
+        if is_operator_kind(prev) { return true }
+        if is_operator_kind(kind) { return true }
+        if prev is .LineComment { return false }
+        return true
+    }
+    let _ = text
+    true
+}
+
+priv fn is_operator_kind(k: TokenKind) -> bool {
+    match k {
+        .ColonEq => true,
+        .FatArrow => true,
+        .Concat => true,
+        .Eq => true,
+        .NotEq => true,
+        .LtGt => true,
+        .Lt => true,
+        .LtEq => true,
+        .Gt => true,
+        .GtEq => true,
+        .Plus => true,
+        .Minus => true,
+        .Star => true,
+        .Slash => true,
+        .Percent => true,
+        .Caret => true,
+        .Tilde => true,
+        .NotTilde => true,
+        .TildeStar => true,
+        .NotTildeStar => true,
+        .AtGt => true,
+        .LtAt => true,
+        .Question => true,
+        .QuestionAmp => true,
+        .QuestionPipe => true,
+        .Hash => true,
+        .Amp => true,
+        .Pipe => true,
+        .LtLt => true,
+        .GtGt => true,
+        .Whitespace => false,
+        .Newline => false,
+        .LineComment => false,
+        .BlockComment => false,
+        .JinjaExpr => false,
+        .JinjaStmt => false,
+        .JinjaComment => false,
+        .Word => false,
+        .QuotedIdent => false,
+        .StringLiteral => false,
+        .NumberLiteral => false,
+        .Param => false,
+        .LParen => false,
+        .RParen => false,
+        .LBracket => false,
+        .RBracket => false,
+        .LBrace => false,
+        .RBrace => false,
+        .Comma => false,
+        .Semi => false,
+        .Dot => false,
+        .Colon => false,
+        .ColonColon => false,
+        .Arrow => false,
+        .Arrow2 => false,
+        .HashArrow => false,
+        .HashArrow2 => false,
+        .Bang => false,
+        .At => false,
+        .UnterminatedString => false,
+        .UnterminatedComment => false,
+        .UnterminatedJinja => false,
+        .Unknown => false,
+    }
+}
+
+priv fn is_sql_keyword(s: str) -> bool {
+    let kws = [
+        "ALL", "ALTER", "AND", "ANY", "ARRAY", "AS", "ASC", "BETWEEN", "BOTH", "BY",
+        "CASE", "CAST", "CHECK", "COLLATE", "COLUMN", "CONFLICT", "CONSTRAINT", "CREATE",
+        "CROSS", "CURRENT", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "DATABASE",
+        "DEFAULT", "DELETE", "DESC", "DISTINCT", "DO", "DROP", "ELSE", "END", "ESCAPE",
+        "EXCEPT", "EXCLUDE", "EXISTS", "FALSE", "FETCH", "FILTER", "FIRST", "FOLLOWING",
+        "FOR", "FOREIGN", "FROM", "FULL", "GLOB", "GROUP", "GROUPS", "HAVING", "IF",
+        "ILIKE", "IN", "INDEX", "INNER", "INSERT", "INTERSECT", "INTERVAL", "INTO", "IS",
+        "JOIN", "LAST", "LATERAL", "LEFT", "LIKE", "LIMIT", "MERGE", "NATURAL",
+        "NOT", "NOTHING", "NULL", "NULLS", "OFFSET", "ON", "ONLY", "OR", "ORDER", "OUTER",
+        "OVER", "PARTITION", "PRECEDING", "PRIMARY", "QUALIFY", "RANGE", "RECURSIVE",
+        "REFERENCES", "RENAME", "REPLACE", "RETURNING", "RIGHT", "ROLLUP", "ROW", "ROWS",
+        "SAFE_CAST", "SELECT", "SET", "SIMILAR", "SOME", "STRICT", "STRUCT", "TABLE",
+        "TEMP", "TEMPORARY", "THEN", "TIES", "TO", "TRUE", "TRY_CAST", "UNBOUNDED",
+        "UNION", "UNIQUE", "UNNEST", "UPDATE", "USING", "VALUES", "VIEW", "WHEN", "WHERE",
+        "WINDOW", "WITH", "WITHOUT", "ACTION", "ADD", "CASCADE", "CUBE", "GRANT",
+        "ILIKE", "MATERIALIZED", "ORDINALITY", "PIVOT", "UNPIVOT", "QUALIFY",
+    ]
+    for kw in kws {
+        if std.text.eq_ignore_ascii_case(s, kw) { return true }
+    }
+    false
+}
+
+priv fn split_diff_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.is_empty() { return out }
+    let line = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\n' {
+            out.push(line.clone())
+            line = ""
+            i += 1
+        } else if b == '\r' && i + 1 < s.len() && s.byte(i + 1) == '\n' {
+            out.push(line.clone())
+            line = ""
+            i += 2
+        } else {
+            let w = utf8_width_fmt(s, i)
+            line.push(s[i..i + w])
+            i += if w == 0 { 1 } else { w }
+        }
+    }
+    if !line.is_empty() || !s.ends_with("\n") {
+        out.push(line)
+    }
+    out
+}
+
+priv fn diff_ops(a: Vec<str>, b: Vec<str>) -> Vec<DiffOp> {
+    let n = a.len()
+    let m = b.len()
+    let dp: Vec<u64> = []
+    let rows = n + 1
+    let cols = m + 1
+    let total = rows * cols
+    let z: u64 = 0
+    while z < total {
+        dp.push(0)
+        z += 1
+    }
+    let i: u64 = n
+    while i > 0 {
+        let ii = i - 1
+        let j: u64 = m
+        while j > 0 {
+            let jj = j - 1
+            let at = ii * cols + jj
+            if a[ii] == b[jj] {
+                dp[at] = dp[(ii + 1) * cols + (jj + 1)] + 1
+            } else {
+                let down = dp[(ii + 1) * cols + jj]
+                let right = dp[ii * cols + (jj + 1)]
+                dp[at] = if down >= right { down } else { right }
+            }
+            j -= 1
+        }
+        i -= 1
+    }
+    let ops: Vec<DiffOp> = []
+    let x: u64 = 0
+    let y: u64 = 0
+    while x < n && y < m {
+        if a[x] == b[y] {
+            ops.push(DiffOp { kind: 0, ai: x, bi: y })
+            x += 1
+            y += 1
+        } else if dp[(x + 1) * cols + y] >= dp[x * cols + (y + 1)] {
+            ops.push(DiffOp { kind: 1, ai: x, bi: y })
+            x += 1
+        } else {
+            ops.push(DiffOp { kind: 2, ai: x, bi: y })
+            y += 1
+        }
+    }
+    while x < n {
+        ops.push(DiffOp { kind: 1, ai: x, bi: y })
+        x += 1
+    }
+    while y < m {
+        ops.push(DiffOp { kind: 2, ai: x, bi: y })
+        y += 1
+    }
+    ops
+}
+
+priv fn hunk_bounds(ops: Vec<DiffOp>, start: u64) -> (u64, u64) {
+    let hunk_start = if start >= 3 { start - 3 } else { 0 }
+    let hunk_end = start
+    while hunk_end < ops.len() {
+        if ops[hunk_end].kind != 0 {
+            hunk_end += 1
+        } else {
+            let look = hunk_end
+            let gap: u64 = 0
+            while look < ops.len() && ops[look].kind == 0 && gap < 6 {
+                look += 1
+                gap += 1
+            }
+            if look < ops.len() && ops[look].kind != 0 && gap < 6 {
+                hunk_end = look
+            } else {
+                hunk_end = if hunk_end + 3 < ops.len() { hunk_end + 3 } else { ops.len() }
+                break
+            }
+        }
+    }
+    (hunk_start, hunk_end)
+}
+
+priv fn emit_hunk(mut out: str, ops: Vec<DiffOp>, a: Vec<str>, b: Vec<str>, start: u64, end: u64) {
+    let old_start = line_no_old(ops, start)
+    let new_start = line_no_new(ops, start)
+    let old_count: u64 = 0
+    let new_count: u64 = 0
+    let i = start
+    while i < end {
+        if ops[i].kind == 0 {
+            old_count += 1
+            new_count += 1
+        } else if ops[i].kind == 1 {
+            old_count += 1
+        } else {
+            new_count += 1
+        }
+        i += 1
+    }
+    out.push("@@ -$old_start,$old_count +$new_start,$new_count @@\n")
+    i = start
+    while i < end {
+        if ops[i].kind == 0 {
+            out.push(" ${a[ops[i].ai]}\n")
+        } else if ops[i].kind == 1 {
+            out.push("-${a[ops[i].ai]}\n")
+        } else {
+            out.push("+${b[ops[i].bi]}\n")
+        }
+        i += 1
+    }
+}
+
+priv fn line_no_old(ops: Vec<DiffOp>, start: u64) -> u64 {
+    let n: u64 = 1
+    let i: u64 = 0
+    while i < start {
+        if ops[i].kind != 2 { n += 1 }
+        i += 1
+    }
+    n
+}
+
+priv fn line_no_new(ops: Vec<DiffOp>, start: u64) -> u64 {
+    let n: u64 = 1
+    let i: u64 = 0
+    while i < start {
+        if ops[i].kind != 1 { n += 1 }
+        i += 1
+    }
+    n
+}
