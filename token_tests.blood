@@ -1,0 +1,38 @@
+namespace bsql
+
+test "Token copies kind and span" {
+    let t = Token { kind: .Word, span: Span { start: 0, len: 6 } }
+    let u = t
+    assert t == u
+    assert t.kind == .Word
+    assert t.span.len == 6
+}
+
+test "token_text slices without copying the source owner" {
+    let src = "SELECT 1"
+    let t = Token { kind: .Word, span: Span { start: 0, len: 6 } }
+    assert token_text(src, t) == "SELECT"
+    assert span_text(src, Span { start: 7, len: 1 }) == "1"
+}
+
+test "span_text never traps on bad spans or UTF-8 interiors" {
+    let src = "a€b"
+    assert span_text(src, Span { start: 0, len: 0 }) == ""
+    assert span_text(src, Span { start: 99, len: 4 }) == ""
+    assert span_text(src, Span { start: 1, len: 1 }).len() == 0 || span_text(src, Span { start: 1, len: 1 }) == "€"
+    assert span_text(src, Span { start: 1, len: 3 }) == "€"
+}
+
+test "trivia and error classifiers" {
+    assert TokenKind.is_trivia(.Whitespace)
+    assert TokenKind.is_trivia(.Newline)
+    assert TokenKind.is_trivia(.LineComment)
+    assert TokenKind.is_trivia(.BlockComment)
+    assert !TokenKind.is_trivia(.Word)
+    assert !TokenKind.is_trivia(.JinjaExpr)
+    assert TokenKind.is_error(.UnterminatedString)
+    assert TokenKind.is_error(.UnterminatedComment)
+    assert TokenKind.is_error(.UnterminatedJinja)
+    assert TokenKind.is_error(.Unknown)
+    assert !TokenKind.is_error(.StringLiteral)
+}

@@ -115,7 +115,7 @@ test "invalid dialect and format fail" {
 }
 
 test "run exit codes and output" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
         assert run(["--version"]) == 0
         assert std.sys.Stdio.Capture.stdout_text()? == "bsql 0.1.0-dev\n"
 
@@ -133,9 +133,12 @@ test "run exit codes and output" {
         assert run([]) == 0
         assert std.sys.Stdio.Capture.stdout_text()?.contains("--dialect")
 
-        assert run(["lint", "--dialect", "bigquery", "schema.sql"]) == 0
+        std.sys.Stdio.Capture.feed_text("SELECT 1;\n")
+        assert run(["lint", "--dialect", "bigquery", "tests/fixtures/bigquery.sql"]) == 0
         assert run(["fmt", "--check", "--format", "json"]) == 0
+        std.sys.Stdio.Capture.feed_text("SELECT 1;\n")
         assert run(["lint", "-"]) == 0
+        std.sys.Stdio.Capture.feed_text("SELECT 1;\n")
         assert run(["fmt", "-"]) == 0
 
         assert run(["--bogus"]) == 2
