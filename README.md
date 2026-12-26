@@ -1,12 +1,16 @@
 # bsql
 
-Single-binary SQL formatter and linter written in Blood.
+Single-binary SQL and dbt formatter/linter written in Blood `0.0.23`.
 
-Targets Postgres, SQLite, Snowflake, and BigQuery, including dbt/Jinja repositories. CI output includes SARIF 2.1.0.
+Dialects: Postgres, SQLite, Snowflake, BigQuery. dbt/Jinja tags are preserved. `bsql lint --format sarif` writes SARIF 2.1.0 for GitHub Code Scanning.
 
-## Status
+## Build
 
-`0.1.0-dev`. This tree includes the CLI, a lossless SQL lexer, a fault-tolerant lossless CST parser, a deterministic SQL/dbt formatter, a SQL/dbt lint rule engine with `--fix`, and SARIF 2.1.0 output.
+Requires Blood `v0.0.23` and Clang 16+.
+
+```
+blood build -o bsql
+```
 
 ## Usage
 
@@ -17,20 +21,66 @@ bsql --help
 bsql --version
 ```
 
-Options:
+`-` reads stdin. With no paths, `lint` and `fmt` also read stdin.
 
-- `--dialect <postgres|sqlite|snowflake|bigquery>`
-- `--format <text|tty|diff|json|sarif>`
-- `--config <path>` — load `bsql.toml` (defaults to `./bsql.toml` when present)
-- `--check` — exit `1` when files would change or have findings
-- `--diff` — print a unified diff and exit `1` when files would change
-- `--fix` — apply safe lint fixes
+| Flag | Meaning |
+| --- | --- |
+| `--dialect <postgres\|sqlite\|snowflake\|bigquery>` | Override dialect (default `postgres`, or `bsql.toml`) |
+| `--format <text\|tty\|diff\|json\|sarif>` | Diagnostic or diff output |
+| `--config <path>` | Load `bsql.toml` (defaults to `./bsql.toml` when present) |
+| `--check` | Exit `1` when files would change or have findings; do not rewrite |
+| `--diff` | Print a unified diff and exit `1` when files would change |
+| `--fix` | Apply safe lint fixes |
 
-`bsql fmt` reprints SQL from the lossless CST. Files are rewritten in place only when the formatted text differs. `-` reads stdin and writes formatted SQL to stdout. `--check` does not modify files. `--diff` prints `--- <path>` / `+++ <path>` hunks. Comments, string literals, quoted identifiers, and dbt/Jinja tags are preserved. Empty or whitespace-only input formats to empty output.
+`bsql fmt` reprints SQL from the lossless CST. Files are rewritten in place only when the formatted text differs. `--diff` prints `--- <path>` / `+++ <path>` hunks. Comments, string literals, quoted identifiers, and dbt/Jinja tags stay intact.
 
-`bsql lint` runs `BSQL000`–`BSQL012`. Default text output is `path:line:col: severity[RULE]: message`. `--format json` writes a JSON array. `--format sarif` writes one SARIF 2.1.0 document for every input (stdout, or stderr when `--fix` rewrites stdin). `--fix` applies non-overlapping safe edits (in place for files; fixed SQL on stdout for stdin). `-- noqa` on a line suppresses lint findings that start on that line; `-- noqa: BSQL001, BSQL006` suppresses only those codes. Blanket `-- noqa` does not hide `BSQL000` parse errors unless `BSQL000` is listed.
+`bsql lint` default text output is `path:line:col: severity[RULE]: message`. `--format json` writes a JSON array. `--format sarif` writes one SARIF 2.1.0 document for every input (stdout, or stderr when `--fix` rewrites stdin). `--fix` applies non-overlapping safe edits.
 
-GitHub Code Scanning:
+Exit codes: `0` success, `1` findings or `--check`/`--diff` changes, `2` usage, config, IO, or non-UTF-8 errors.
+
+## Rules
+
+| Code | Fixable | Description |
+| --- | --- | --- |
+| `BSQL000` | no | SQL parse or lex error |
+| `BSQL001` | yes | SQL keywords must be uppercase |
+| `BSQL002` | yes | No trailing spaces or tabs at line ends |
+| `BSQL003` | yes | Non-empty files must end with a single newline |
+| `BSQL004` | yes | No hard tabs outside strings, comments, and Jinja |
+| `BSQL005` | no | Lines must not exceed `max_line_length` |
+| `BSQL006` | no | Discourage `SELECT *` and `SELECT t.*` |
+| `BSQL007` | yes | Require explicit `AS` for SELECT column aliases |
+| `BSQL008` | no | `SELECT DISTINCT` is redundant with `GROUP BY` |
+| `BSQL009` | no | Avoid positional integers in `ORDER BY` or `GROUP BY` |
+| `BSQL010` | no | `DELETE` and `UPDATE` should include `WHERE` |
+| `BSQL011` | yes | Prefer `<>` over `!=` |
+| `BSQL012` | yes | Require a single space inside dbt/Jinja delimiters |
+
+## Configuration
+
+`bsql.toml`:
+
+```toml
+dialect = "postgres"
+max_line_length = 100
+indent_width = 4
+uppercase_keywords = true
+select_rules = []
+exclude_rules = ["BSQL006"]
+```
+
+CLI `--dialect` overrides config. Empty `select_rules` enables every rule. `exclude_rules` always wins. `BSQL000` stays enabled unless it is listed in `exclude_rules`.
+
+Inline suppression:
+
+```sql
+SELECT id FROM t; -- noqa
+SELECT id FROM t; -- noqa: BSQL001, BSQL006
+```
+
+`-- noqa` on a line suppresses findings that start on that line. `-- noqa: BSQL001, BSQL006` suppresses only those codes. Blanket `-- noqa` does not hide `BSQL000` unless `BSQL000` is listed.
+
+## GitHub Code Scanning
 
 ```yaml
 - run: bsql lint --format sarif models/*.sql > bsql.sarif || test $? -eq 1
@@ -39,11 +89,20 @@ GitHub Code Scanning:
     sarif_file: bsql.sarif
 ```
 
-`bsql.toml` keys: `dialect`, `max_line_length` (default `100`), `indent_width` (default `4`), `uppercase_keywords` (default `true`), `select_rules`, `exclude_rules`. CLI `--dialect` overrides config. Unknown flags, missing flag values, invalid dialect/format/config, unknown subcommands, IO errors, and non-UTF-8 input exit `2`. Findings exit `1`.
+## Benchmarks
+
+Measured on Linux x86_64, 4 vCPU, Blood `0.0.23`, `hyperfine --warmup 2 --runs 5`. Median wall time:
+
+| Command | 10 files | 100 files | 500 files |
+| --- | --- | --- | --- |
+| `bsql lint` | 3.6 ms | 19.5 ms | 93.9 ms |
+| `bsql fmt --check` | 4.3 ms | 36.7 ms | 180.2 ms |
+| `sqruff lint` | 53.2 ms | 248.5 ms | 1.122 s |
+| `sqlfluff lint` | 2.554 s | 21.056 s | 106.822 s |
+
+`bsql` v0.1 implements 12 core rules versus `sqlfluff`'s full rule set. Reproduction steps, machine metadata, and min–max ranges are in [`bench/README.md`](bench/README.md).
 
 ## Development
-
-Requires Blood `v0.0.23` and Clang 16+.
 
 ```
 blood check

@@ -8,3 +8,7 @@
 *.o
 *.obj
 /bsql
+bench/corpus/
+bench/tmp/
+bench/out/
+bench/results/

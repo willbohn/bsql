@@ -1,6 +1,6 @@
 namespace bsql
 
-pub const VERSION: str = "0.1.0-dev"
+pub const VERSION: str = "0.1.0"
 
 /// Output format selected by `--format`.
 @derive(Copy, Eq)
@@ -59,7 +59,7 @@ pub struct CliError {
 
 pub fn usage_text() -> str {
     """
-    bsql 0.1.0-dev — SQL formatter and linter
+    bsql 0.1.0 — SQL formatter and linter
 
     Usage:
       bsql lint [options] [path...]

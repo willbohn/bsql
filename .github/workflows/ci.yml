@@ -63,7 +63,7 @@ jobs:
         run: |
           set -eu
           ./bsql --version
-          test "$(./bsql --version)" = "bsql 0.1.0-dev"
+          test "$(./bsql --version)" = "bsql 0.1.0"
           ./bsql --help >/dev/null
           set +e
           ./bsql --bogus >/dev/null 2>bogus.err
@@ -143,3 +143,11 @@ jobs:
           set -eu
           python3 -m pip install --user jsonschema
           python3 tests/validate_sarif.py ./bsql
+
+      - name: Benchmark corpus smoke
+        run: |
+          set -eu
+          tmp=$(mktemp -d)
+          python3 bench/gen_corpus.py --size small --out "$tmp" --force
+          ./bsql fmt --check "$tmp/small"/*.sql
+          ./bsql lint "$tmp/small"/*.sql
