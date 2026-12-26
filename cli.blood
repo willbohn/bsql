@@ -92,7 +92,7 @@ pub fn parse_args(args: Vec<str>) -> Command fails { CliError } {
 }
 
 /// Run the CLI and return the process exit code.
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     try {
         match parse_args(args)? {
             .Help => {
@@ -103,8 +103,8 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
                 std.sys.Stdio.write_out("bsql $VERSION\n")?
                 0
             },
-            .Lint { opts } => bind_stub(opts),
-            .Fmt { opts } => bind_stub(opts),
+            .Lint { opts } => lex_inputs(opts)?,
+            .Fmt { opts } => lex_inputs(opts)?,
         }
     } catch {
         CliError { message } => {
@@ -112,17 +112,45 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
             2
         },
         std.sys.IoError { .. } => 2,
+        std.Malformed { .. } => 2,
     }
 }
 
-/// Bind parsed options to the shared types the later pipeline will use.
-/// File loading is still stubbed: an empty stdin `SourceFile` stands in until PR 2+.
-priv fn bind_stub(opts: Options) -> u8 {
+/// Load each operand and run the lossless lexer. Parser and formatter land later.
+priv fn lex_inputs(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let dialect = opts.dialect ?? .Postgres
-    let name = dialect.as_str()
-    let src = SourceFile.new("-", "")
+    let dialect_name = dialect.as_str()
+    if opts.paths.is_empty() {
+        return lex_one("-", read_stdin()?, dialect, dialect_name)
+    }
+    for path in opts.paths {
+        let text = if path == "-" { read_stdin()? } else { std.sys.Fs.read_text(path)? }
+        let status = lex_one(path, text, dialect, dialect_name)
+        if status != 0 { return status }
+    }
+    0
+}
+
+priv fn read_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+}
+
+/// Lex `text` and confirm the token stream reconstructs the source.
+priv fn lex_one(path: str, text: str, dialect: Dialect, dialect_name: str) -> u8 {
+    let src = SourceFile.new(path, text)
+    if dialect_name.is_empty() { return 2 }
+    let result = lex(src.text, dialect)
+    let covered: u64 = 0
+    for t in result.tokens {
+        covered += token_text(src.text, t).len()
+        if t.kind.is_trivia() { continue }
+        if t.kind.is_error() { continue }
+    }
+    if next_token(src.text, dialect, src.text.len()) is .Some(_) { return 1 }
+    if covered != src.text.len() { return 1 }
+    if span_text(src.text, Span { start: 0, len: 0 }).len() != 0 { return 1 }
     let (line, col) = src.line_col(0)
-    if name.is_empty() || line != 1 || col != 1 { 1 } else { 0 }
+    if line != 1 || col != 1 { 1 } else { 0 }
 }
 
 priv fn parse_options(args: Vec<str>) -> Options fails { CliError } {

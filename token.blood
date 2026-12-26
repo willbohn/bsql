@@ -1,0 +1,243 @@
+namespace bsql
+
+/// Lexical token class. Trivia is preserved so the stream is lossless.
+@derive(Copy, Eq)
+pub enum TokenKind {
+    Whitespace,
+    Newline,
+    LineComment,
+    BlockComment,
+    JinjaExpr,
+    JinjaStmt,
+    JinjaComment,
+    Word,
+    QuotedIdent,
+    StringLiteral,
+    NumberLiteral,
+    Param,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Comma,
+    Semi,
+    Dot,
+    Colon,
+    ColonColon,
+    ColonEq,
+    Arrow,
+    Arrow2,
+    HashArrow,
+    HashArrow2,
+    FatArrow,
+    Concat,
+    Eq,
+    NotEq,
+    LtGt,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Caret,
+    Tilde,
+    NotTilde,
+    TildeStar,
+    NotTildeStar,
+    AtGt,
+    LtAt,
+    Question,
+    QuestionAmp,
+    QuestionPipe,
+    Hash,
+    Amp,
+    Pipe,
+    LtLt,
+    GtGt,
+    Bang,
+    At,
+    UnterminatedString,
+    UnterminatedComment,
+    UnterminatedJinja,
+    Unknown,
+}
+
+/// One lossless token: a kind plus a byte span into the original source.
+@derive(Copy, Eq)
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+}
+
+/// Lexer diagnostic for an error token. `message` is a static string.
+pub struct LexDiagnostic {
+    pub span: Span,
+    pub message: str,
+}
+
+/// Full lossless lex of one source string.
+pub struct LexResult {
+    pub tokens: Vec<Token>,
+    pub diagnostics: Vec<LexDiagnostic>,
+}
+
+/// Slice `span` out of `src` without allocating. Invalid spans yield an empty view.
+pub fn span_text(src: str, span: Span) -> view str {
+    let n = src.len()
+    let start = span.start.to_u64()
+    if start >= n { return src[n..n] }
+    let raw_end = start + span.len.to_u64()
+    let end = if raw_end > n { n } else { raw_end }
+    let a = if src.is_char_boundary(start) { start } else { src.floor_char_boundary(start) }
+    let b = if end == n || src.is_char_boundary(end) { end } else { src.floor_char_boundary(end) }
+    if b < a { src[a..a] } else { src[a..b] }
+}
+
+/// Slice a token's original text out of `src` without allocating.
+pub fn token_text(src: str, tok: Token) -> view str {
+    span_text(src, tok.span)
+}
+
+/// True for whitespace, newlines, and comments.
+pub fn TokenKind.is_trivia(k: TokenKind) -> bool {
+    match k {
+        .Whitespace => true,
+        .Newline => true,
+        .LineComment => true,
+        .BlockComment => true,
+        .JinjaExpr => false,
+        .JinjaStmt => false,
+        .JinjaComment => false,
+        .Word => false,
+        .QuotedIdent => false,
+        .StringLiteral => false,
+        .NumberLiteral => false,
+        .Param => false,
+        .LParen => false,
+        .RParen => false,
+        .LBracket => false,
+        .RBracket => false,
+        .LBrace => false,
+        .RBrace => false,
+        .Comma => false,
+        .Semi => false,
+        .Dot => false,
+        .Colon => false,
+        .ColonColon => false,
+        .ColonEq => false,
+        .Arrow => false,
+        .Arrow2 => false,
+        .HashArrow => false,
+        .HashArrow2 => false,
+        .FatArrow => false,
+        .Concat => false,
+        .Eq => false,
+        .NotEq => false,
+        .LtGt => false,
+        .Lt => false,
+        .LtEq => false,
+        .Gt => false,
+        .GtEq => false,
+        .Plus => false,
+        .Minus => false,
+        .Star => false,
+        .Slash => false,
+        .Percent => false,
+        .Caret => false,
+        .Tilde => false,
+        .NotTilde => false,
+        .TildeStar => false,
+        .NotTildeStar => false,
+        .AtGt => false,
+        .LtAt => false,
+        .Question => false,
+        .QuestionAmp => false,
+        .QuestionPipe => false,
+        .Hash => false,
+        .Amp => false,
+        .Pipe => false,
+        .LtLt => false,
+        .GtGt => false,
+        .Bang => false,
+        .At => false,
+        .UnterminatedString => false,
+        .UnterminatedComment => false,
+        .UnterminatedJinja => false,
+        .Unknown => false,
+    }
+}
+
+/// True for error tokens that also emit a diagnostic.
+pub fn TokenKind.is_error(k: TokenKind) -> bool {
+    match k {
+        .UnterminatedString => true,
+        .UnterminatedComment => true,
+        .UnterminatedJinja => true,
+        .Unknown => true,
+        .Whitespace => false,
+        .Newline => false,
+        .LineComment => false,
+        .BlockComment => false,
+        .JinjaExpr => false,
+        .JinjaStmt => false,
+        .JinjaComment => false,
+        .Word => false,
+        .QuotedIdent => false,
+        .StringLiteral => false,
+        .NumberLiteral => false,
+        .Param => false,
+        .LParen => false,
+        .RParen => false,
+        .LBracket => false,
+        .RBracket => false,
+        .LBrace => false,
+        .RBrace => false,
+        .Comma => false,
+        .Semi => false,
+        .Dot => false,
+        .Colon => false,
+        .ColonColon => false,
+        .ColonEq => false,
+        .Arrow => false,
+        .Arrow2 => false,
+        .HashArrow => false,
+        .HashArrow2 => false,
+        .FatArrow => false,
+        .Concat => false,
+        .Eq => false,
+        .NotEq => false,
+        .LtGt => false,
+        .Lt => false,
+        .LtEq => false,
+        .Gt => false,
+        .GtEq => false,
+        .Plus => false,
+        .Minus => false,
+        .Star => false,
+        .Slash => false,
+        .Percent => false,
+        .Caret => false,
+        .Tilde => false,
+        .NotTilde => false,
+        .TildeStar => false,
+        .NotTildeStar => false,
+        .AtGt => false,
+        .LtAt => false,
+        .Question => false,
+        .QuestionAmp => false,
+        .QuestionPipe => false,
+        .Hash => false,
+        .Amp => false,
+        .Pipe => false,
+        .LtLt => false,
+        .GtGt => false,
+        .Bang => false,
+        .At => false,
+    }
+}

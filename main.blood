@@ -1,6 +1,6 @@
 namespace bsql
 
 /// Program entry. `std.os.args()[0]` is the first CLI argument, not the program name.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     run(std.os.args())
 }

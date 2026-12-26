@@ -1,0 +1,628 @@
+namespace bsql
+
+/// Lex `src` for `dialect`. Never traps: bad input becomes error tokens plus diagnostics.
+///
+/// Jinja tags inside SQL string literals and SQL comments stay inside the enclosing
+/// `StringLiteral`, `LineComment`, or `BlockComment` token. The v0.1 SQL parser therefore
+/// still sees a valid SQL string or comment, and the formatter can preserve that text
+/// verbatim. Top-level `{{ }}` / `{% %}` / `{# #}` tags remain separate Jinja tokens.
+pub fn lex(src: str, dialect: Dialect) -> LexResult {
+    let tokens: Vec<Token> = []
+    let diagnostics: Vec<LexDiagnostic> = []
+    let i: u64 = 0
+    let n = src.len()
+    while i < n {
+        let tok = scan_token(src, dialect, i)
+        if tok.kind.is_error() {
+            diagnostics.push(LexDiagnostic { span: tok.span, message: error_message(tok.kind) })
+        }
+        let next = tok.span.start.to_u64() + tok.span.len.to_u64()
+        tokens.push(tok)
+        if next <= i { break }
+        i = next
+    }
+    LexResult { tokens, diagnostics }
+}
+
+/// Scan one token starting at `offset`. `.None` at or past EOF.
+pub fn next_token(src: str, dialect: Dialect, offset: u64) -> Option<Token> {
+    if offset >= src.len() { .None } else { .Some(scan_token(src, dialect, offset)) }
+}
+
+priv fn error_message(kind: TokenKind) -> str {
+    match kind {
+        .UnterminatedString => "unterminated string literal",
+        .UnterminatedComment => "unterminated block comment",
+        .UnterminatedJinja => "unterminated Jinja tag",
+        .Unknown => "unexpected character",
+        .Whitespace => "unexpected character",
+        .Newline => "unexpected character",
+        .LineComment => "unexpected character",
+        .BlockComment => "unexpected character",
+        .JinjaExpr => "unexpected character",
+        .JinjaStmt => "unexpected character",
+        .JinjaComment => "unexpected character",
+        .Word => "unexpected character",
+        .QuotedIdent => "unexpected character",
+        .StringLiteral => "unexpected character",
+        .NumberLiteral => "unexpected character",
+        .Param => "unexpected character",
+        .LParen => "unexpected character",
+        .RParen => "unexpected character",
+        .LBracket => "unexpected character",
+        .RBracket => "unexpected character",
+        .LBrace => "unexpected character",
+        .RBrace => "unexpected character",
+        .Comma => "unexpected character",
+        .Semi => "unexpected character",
+        .Dot => "unexpected character",
+        .Colon => "unexpected character",
+        .ColonColon => "unexpected character",
+        .ColonEq => "unexpected character",
+        .Arrow => "unexpected character",
+        .Arrow2 => "unexpected character",
+        .HashArrow => "unexpected character",
+        .HashArrow2 => "unexpected character",
+        .FatArrow => "unexpected character",
+        .Concat => "unexpected character",
+        .Eq => "unexpected character",
+        .NotEq => "unexpected character",
+        .LtGt => "unexpected character",
+        .Lt => "unexpected character",
+        .LtEq => "unexpected character",
+        .Gt => "unexpected character",
+        .GtEq => "unexpected character",
+        .Plus => "unexpected character",
+        .Minus => "unexpected character",
+        .Star => "unexpected character",
+        .Slash => "unexpected character",
+        .Percent => "unexpected character",
+        .Caret => "unexpected character",
+        .Tilde => "unexpected character",
+        .NotTilde => "unexpected character",
+        .TildeStar => "unexpected character",
+        .NotTildeStar => "unexpected character",
+        .AtGt => "unexpected character",
+        .LtAt => "unexpected character",
+        .Question => "unexpected character",
+        .QuestionAmp => "unexpected character",
+        .QuestionPipe => "unexpected character",
+        .Hash => "unexpected character",
+        .Amp => "unexpected character",
+        .Pipe => "unexpected character",
+        .LtLt => "unexpected character",
+        .GtGt => "unexpected character",
+        .Bang => "unexpected character",
+        .At => "unexpected character",
+    }
+}
+
+priv fn tok(kind: TokenKind, start: u64, end: u64) -> Token {
+    Token {
+        kind,
+        span: Span { start: start.to_u32(), len: (end - start).to_u32() },
+    }
+}
+
+priv fn at(src: str, i: u64) -> u8 {
+    if i < src.len() { src.byte(i) } else { 0 }
+}
+
+priv fn utf8_width(src: str, i: u64) -> u64 {
+    let n = src.len()
+    if i >= n { return 0 }
+    if !src.is_char_boundary(i) {
+        let j = i + 1
+        while j < n && !src.is_char_boundary(j) { j += 1 }
+        return j - i
+    }
+    let b = src.byte(i)
+    let w: u64 = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+    if i + w > n { n - i } else { w }
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_hex(b: u8) -> bool {
+    is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+priv fn is_ident_start(b: u8) -> bool {
+    is_ascii_alpha(b) || b == '_' || b >= 0x80
+}
+priv fn is_ident_continue(b: u8) -> bool {
+    is_ident_start(b) || is_digit(b) || b == '$'
+}
+priv fn is_dollar_tag_start(b: u8) -> bool {
+    is_ascii_alpha(b) || b == '_'
+}
+priv fn is_dollar_tag_continue(b: u8) -> bool {
+    is_dollar_tag_start(b) || is_digit(b)
+}
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == 0x0B || b == 0x0C
+}
+
+priv fn scan_token(src: str, dialect: Dialect, start: u64) -> Token {
+    let n = src.len()
+    if start >= n {
+        return tok(.Unknown, n, n)
+    }
+    if !src.is_char_boundary(start) {
+        return tok(.Unknown, start, start + utf8_width(src, start))
+    }
+
+    let b = src.byte(start)
+
+    if b == '\n' { return tok(.Newline, start, start + 1) }
+    if b == '\r' && at(src, start + 1) == '\n' { return tok(.Newline, start, start + 2) }
+    if is_space(b) {
+        let i = start + 1
+        while i < n && is_space(at(src, i)) && !(at(src, i) == '\r' && at(src, i + 1) == '\n') {
+            i += 1
+        }
+        return tok(.Whitespace, start, i)
+    }
+
+    if b == '-' && at(src, start + 1) == '-' {
+        let i = start + 2
+        while i < n && at(src, i) != '\n' && at(src, i) != '\r' { i += utf8_width(src, i) }
+        return tok(.LineComment, start, i)
+    }
+    if dialect is .BigQuery && b == '#' {
+        let i = start + 1
+        while i < n && at(src, i) != '\n' && at(src, i) != '\r' { i += utf8_width(src, i) }
+        return tok(.LineComment, start, i)
+    }
+    if b == '/' && at(src, start + 1) == '*' {
+        return scan_block_comment(src, dialect, start)
+    }
+
+    if b == '{' {
+        let n1 = at(src, start + 1)
+        if n1 == '{' || n1 == '%' || n1 == '#' {
+            return scan_jinja(src, start)
+        }
+    }
+
+    if scan_prefixed_string(src, dialect, start) is .Some(prefixed) {
+        return prefixed
+    }
+
+    if b == '\'' {
+        return scan_quoted(src, dialect, start, '\'', .StringLiteral, quote_backslash(dialect, false))
+    }
+    if b == '"' {
+        if dialect is .BigQuery {
+            return scan_quoted(src, dialect, start, '"', .StringLiteral, true)
+        }
+        return scan_quoted(src, dialect, start, '"', .QuotedIdent, false)
+    }
+    if b == '`' && dialect is .Sqlite {
+        return scan_quoted(src, dialect, start, '`', .QuotedIdent, false)
+    }
+    if b == '`' && dialect is .BigQuery {
+        return scan_quoted(src, dialect, start, '`', .QuotedIdent, true)
+    }
+    if b == '[' && dialect is .Sqlite {
+        return scan_bracket_ident(src, start)
+    }
+    if b == '$' {
+        return scan_dollar(src, dialect, start)
+    }
+
+    if is_digit(b) || (b == '.' && is_digit(at(src, start + 1))) {
+        return scan_number(src, start)
+    }
+    if is_ident_start(b) {
+        return scan_word(src, start)
+    }
+
+    if scan_param(src, dialect, start) is .Some(param) {
+        return param
+    }
+
+    scan_operator(src, dialect, start)
+}
+
+priv fn quote_backslash(dialect: Dialect, raw: bool) -> bool {
+    if raw { return false }
+    dialect is .Snowflake || dialect is .BigQuery
+}
+
+priv fn scan_block_comment(src: str, dialect: Dialect, start: u64) -> Token {
+    let n = src.len()
+    let i = start + 2
+    let depth: u64 = 1
+    let nest = dialect is .Postgres
+    while i < n {
+        if at(src, i) == '/' && at(src, i + 1) == '*' && nest {
+            depth += 1
+            i += 2
+        } else if at(src, i) == '*' && at(src, i + 1) == '/' {
+            depth -= 1
+            i += 2
+            if depth == 0 { return tok(.BlockComment, start, i) }
+        } else {
+            i += utf8_width(src, i)
+        }
+    }
+    tok(.UnterminatedComment, start, n)
+}
+
+priv fn scan_jinja(src: str, start: u64) -> Token {
+    let n = src.len()
+    let kind_byte = at(src, start + 1)
+    let kind: TokenKind = if kind_byte == '{' { .JinjaExpr } else if kind_byte == '%' { .JinjaStmt } else { .JinjaComment }
+    let close0: u8 = if kind_byte == '{' { '}' } else if kind_byte == '%' { '%' } else { '#' }
+    let i = start + 2
+    if at(src, i) == '-' { i += 1 }
+    let quote: u8 = 0
+    while i < n {
+        let b = at(src, i)
+        if kind is .JinjaComment {
+            if b == '#' && at(src, i + 1) == '}' {
+                return tok(kind, start, i + 2)
+            }
+            if b == '-' && at(src, i + 1) == '#' && at(src, i + 2) == '}' {
+                return tok(kind, start, i + 3)
+            }
+            i += utf8_width(src, i)
+        } else if quote != 0 {
+            if b == '\\' && i + 1 < n {
+                i += 1
+                i += utf8_width(src, i)
+            } else if b == quote {
+                if at(src, i + 1) == quote {
+                    i += 2
+                } else {
+                    quote = 0
+                    i += 1
+                }
+            } else {
+                i += utf8_width(src, i)
+            }
+        } else if b == '\'' || b == '"' {
+            quote = b
+            i += 1
+        } else if b == close0 && at(src, i + 1) == '}' {
+            return tok(kind, start, i + 2)
+        } else if b == '-' && at(src, i + 1) == close0 && at(src, i + 2) == '}' {
+            return tok(kind, start, i + 3)
+        } else {
+            i += utf8_width(src, i)
+        }
+    }
+    tok(.UnterminatedJinja, start, n)
+}
+
+priv fn scan_prefixed_string(src: str, dialect: Dialect, start: u64) -> Option<Token> {
+    if dialect is .Postgres {
+        let b = at(src, start)
+        if (b == 'E' || b == 'e') && at(src, start + 1) == '\'' {
+            return .Some(scan_quoted_from(src, start, start + 1, '\'', .StringLiteral, true, true))
+        }
+        return .None
+    }
+    if dialect is .Sqlite {
+        let b = at(src, start)
+        if (b == 'X' || b == 'x') && at(src, start + 1) == '\'' {
+            return .Some(scan_quoted_from(src, start, start + 1, '\'', .StringLiteral, false, true))
+        }
+        return .None
+    }
+    if dialect is .BigQuery {
+        return scan_bq_prefixed(src, start)
+    }
+    .None
+}
+
+priv fn scan_bq_prefixed(src: str, start: u64) -> Option<Token> {
+    let n = src.len()
+    let i = start
+    let raw = false
+    let bytes = false
+    let c0 = ascii_lower(at(src, i))
+    if c0 == 'r' {
+        raw = true
+        i += 1
+        let c1 = ascii_lower(at(src, i))
+        if c1 == 'b' {
+            bytes = true
+            i += 1
+        }
+    } else if c0 == 'b' {
+        bytes = true
+        i += 1
+        let c1 = ascii_lower(at(src, i))
+        if c1 == 'r' {
+            raw = true
+            i += 1
+        }
+    } else {
+        return .None
+    }
+    if !raw && !bytes { return .None }
+    let q = at(src, i)
+    if q != '\'' && q != '"' { return .None }
+    if i + 2 < n && at(src, i + 1) == q && at(src, i + 2) == q {
+        return .Some(scan_triple_from(src, start, i, q, raw))
+    }
+    .Some(scan_quoted_from(src, start, i, q, .StringLiteral, !raw, false))
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn scan_quoted(src: str, dialect: Dialect, start: u64, quote: u8, kind: TokenKind, backslash: bool) -> Token {
+    if dialect is .BigQuery && kind is .StringLiteral {
+        let n = src.len()
+        if start + 2 < n && at(src, start + 1) == quote && at(src, start + 2) == quote {
+            return scan_triple_from(src, start, start, quote, false)
+        }
+    }
+    let doubled = !(dialect is .BigQuery)
+    scan_quoted_from(src, start, start, quote, kind, backslash, doubled)
+}
+
+priv fn scan_quoted_from(src: str, start: u64, quote_at: u64, quote: u8, kind: TokenKind, backslash: bool, doubled: bool) -> Token {
+    let n = src.len()
+    let i = quote_at + 1
+    while i < n {
+        let b = at(src, i)
+        if backslash && b == '\\' && i + 1 < n {
+            i += 1
+            i += utf8_width(src, i)
+        } else if b == quote {
+            if doubled && at(src, i + 1) == quote {
+                i += 2
+            } else {
+                return tok(kind, start, i + 1)
+            }
+        } else {
+            i += utf8_width(src, i)
+        }
+    }
+    tok(.UnterminatedString, start, n)
+}
+
+priv fn scan_triple_from(src: str, start: u64, quote_at: u64, quote: u8, raw: bool) -> Token {
+    let n = src.len()
+    let i = quote_at + 3
+    while i < n {
+        let b = at(src, i)
+        if !raw && b == '\\' && i + 1 < n {
+            i += 1
+            i += utf8_width(src, i)
+        } else if b == quote && at(src, i + 1) == quote && at(src, i + 2) == quote {
+            return tok(.StringLiteral, start, i + 3)
+        } else {
+            i += utf8_width(src, i)
+        }
+    }
+    tok(.UnterminatedString, start, n)
+}
+
+priv fn scan_bracket_ident(src: str, start: u64) -> Token {
+    let n = src.len()
+    let i = start + 1
+    while i < n {
+        if at(src, i) == ']' {
+            return tok(.QuotedIdent, start, i + 1)
+        }
+        i += utf8_width(src, i)
+    }
+    tok(.UnterminatedString, start, n)
+}
+
+priv fn scan_dollar(src: str, dialect: Dialect, start: u64) -> Token {
+    let n = src.len()
+    if dialect is .Postgres && is_digit(at(src, start + 1)) {
+        let i = start + 1
+        while i < n && is_digit(at(src, i)) { i += 1 }
+        return tok(.Param, start, i)
+    }
+    if dialect is .Sqlite && is_ident_start(at(src, start + 1)) {
+        return scan_named_param(src, start)
+    }
+    if dialect is .Postgres {
+        if scan_dollar_quote(src, start) is .Some(dq) {
+            return dq
+        }
+    }
+    if dialect is .Snowflake && at(src, start + 1) == '$' {
+        return finish_dollar_quote(src, start, start, 2)
+    }
+    tok(.Unknown, start, start + 1)
+}
+
+priv fn scan_dollar_quote(src: str, start: u64) -> Option<Token> {
+    let n = src.len()
+    let i = start + 1
+    if at(src, i) == '$' {
+        return .Some(finish_dollar_quote(src, start, start, 2))
+    }
+    if !is_dollar_tag_start(at(src, i)) { return .None }
+    i += 1
+    while i < n && is_dollar_tag_continue(at(src, i)) { i += 1 }
+    if at(src, i) != '$' { return .None }
+    .Some(finish_dollar_quote(src, start, start, i + 1 - start))
+}
+
+priv fn finish_dollar_quote(src: str, start: u64, tag_start: u64, open_len: u64) -> Token {
+    let n = src.len()
+    let i = start + open_len
+    while i <= n {
+        if i + open_len <= n && dollar_tag_matches(src, tag_start, open_len, i) {
+            return tok(.StringLiteral, start, i + open_len)
+        }
+        if i >= n { break }
+        i += utf8_width(src, i)
+    }
+    tok(.UnterminatedString, start, n)
+}
+
+priv fn dollar_tag_matches(src: str, tag_start: u64, open_len: u64, at_pos: u64) -> bool {
+    if at_pos + open_len > src.len() { return false }
+    for k in 0..open_len {
+        if at(src, at_pos + k) != at(src, tag_start + k) { return false }
+    }
+    true
+}
+
+priv fn scan_number(src: str, start: u64) -> Token {
+    let n = src.len()
+    let i = start
+    if at(src, i) == '0' && (at(src, i + 1) == 'x' || at(src, i + 1) == 'X') && is_hex(at(src, i + 2)) {
+        i += 2
+        while i < n && is_hex(at(src, i)) { i += 1 }
+        return tok(.NumberLiteral, start, i)
+    }
+    if at(src, i) == '.' {
+        i += 1
+        while i < n && is_digit(at(src, i)) { i += 1 }
+    } else {
+        while i < n && is_digit(at(src, i)) { i += 1 }
+        if at(src, i) == '.' && is_digit(at(src, i + 1)) {
+            i += 1
+            while i < n && is_digit(at(src, i)) { i += 1 }
+        }
+    }
+    if at(src, i) == 'e' || at(src, i) == 'E' {
+        let j = i + 1
+        if at(src, j) == '+' || at(src, j) == '-' { j += 1 }
+        if is_digit(at(src, j)) {
+            i = j + 1
+            while i < n && is_digit(at(src, i)) { i += 1 }
+        }
+    }
+    tok(.NumberLiteral, start, i)
+}
+
+priv fn scan_word(src: str, start: u64) -> Token {
+    let n = src.len()
+    let i = start + utf8_width(src, start)
+    while i < n {
+        let b = at(src, i)
+        if b < 0x80 {
+            if !is_ident_continue(b) { break }
+            i += 1
+        } else {
+            i += utf8_width(src, i)
+        }
+    }
+    tok(.Word, start, i)
+}
+
+priv fn scan_param(src: str, dialect: Dialect, start: u64) -> Option<Token> {
+    let b = at(src, start)
+    if dialect is .Sqlite {
+        if b == '?' {
+            let i = start + 1
+            while i < src.len() && is_digit(at(src, i)) { i += 1 }
+            return .Some(tok(.Param, start, i))
+        }
+        if (b == ':' || b == '@') && is_ident_start(at(src, start + 1)) {
+            return .Some(scan_named_param(src, start))
+        }
+    }
+    if dialect is .Snowflake {
+        if b == '?' { return .Some(tok(.Param, start, start + 1)) }
+        if b == ':' && is_digit(at(src, start + 1)) {
+            let i = start + 1
+            while i < src.len() && is_digit(at(src, i)) { i += 1 }
+            return .Some(tok(.Param, start, i))
+        }
+    }
+    if dialect is .BigQuery && b == '@' && (is_ident_start(at(src, start + 1)) || is_digit(at(src, start + 1))) {
+        return .Some(scan_named_param(src, start))
+    }
+    .None
+}
+
+priv fn scan_named_param(src: str, start: u64) -> Token {
+    let n = src.len()
+    let i = start + 1
+    if is_digit(at(src, i)) {
+        while i < n && is_digit(at(src, i)) { i += 1 }
+        return tok(.Param, start, i)
+    }
+    i += utf8_width(src, i)
+    while i < n {
+        let b = at(src, i)
+        if b < 0x80 {
+            if !(is_ident_continue(b) || is_digit(b)) { break }
+            i += 1
+        } else {
+            i += utf8_width(src, i)
+        }
+    }
+    tok(.Param, start, i)
+}
+
+priv fn scan_operator(src: str, dialect: Dialect, start: u64) -> Token {
+    let b = at(src, start)
+    let c = at(src, start + 1)
+    let d = at(src, start + 2)
+
+    if b == '(' { return tok(.LParen, start, start + 1) }
+    if b == ')' { return tok(.RParen, start, start + 1) }
+    if b == '[' { return tok(.LBracket, start, start + 1) }
+    if b == ']' { return tok(.RBracket, start, start + 1) }
+    if b == '{' { return tok(.LBrace, start, start + 1) }
+    if b == '}' { return tok(.RBrace, start, start + 1) }
+    if b == ',' { return tok(.Comma, start, start + 1) }
+    if b == ';' { return tok(.Semi, start, start + 1) }
+    if b == '.' { return tok(.Dot, start, start + 1) }
+
+    if b == ':' && c == ':' { return tok(.ColonColon, start, start + 2) }
+    if b == ':' && c == '=' { return tok(.ColonEq, start, start + 2) }
+    if b == ':' { return tok(.Colon, start, start + 1) }
+
+    if b == '-' && c == '>' && d == '>' { return tok(.Arrow2, start, start + 3) }
+    if b == '-' && c == '>' { return tok(.Arrow, start, start + 2) }
+    if b == '#' && c == '>' && d == '>' { return tok(.HashArrow2, start, start + 3) }
+    if b == '#' && c == '>' { return tok(.HashArrow, start, start + 2) }
+    if b == '=' && c == '>' { return tok(.FatArrow, start, start + 2) }
+    if b == '|' && c == '|' { return tok(.Concat, start, start + 2) }
+    if b == '|' { return tok(.Pipe, start, start + 1) }
+
+    if b == '!' && c == '=' { return tok(.NotEq, start, start + 2) }
+    if b == '!' && c == '~' && d == '*' { return tok(.NotTildeStar, start, start + 3) }
+    if b == '!' && c == '~' { return tok(.NotTilde, start, start + 2) }
+    if b == '!' { return tok(.Bang, start, start + 1) }
+
+    if b == '<' && c == '>' { return tok(.LtGt, start, start + 2) }
+    if b == '<' && c == '=' { return tok(.LtEq, start, start + 2) }
+    if b == '<' && c == '<' { return tok(.LtLt, start, start + 2) }
+    if b == '<' && c == '@' { return tok(.LtAt, start, start + 2) }
+    if b == '<' { return tok(.Lt, start, start + 1) }
+    if b == '>' && c == '=' { return tok(.GtEq, start, start + 2) }
+    if b == '>' && c == '>' { return tok(.GtGt, start, start + 2) }
+    if b == '>' { return tok(.Gt, start, start + 1) }
+    if b == '=' { return tok(.Eq, start, start + 1) }
+
+    if b == '+' { return tok(.Plus, start, start + 1) }
+    if b == '-' { return tok(.Minus, start, start + 1) }
+    if b == '*' { return tok(.Star, start, start + 1) }
+    if b == '/' { return tok(.Slash, start, start + 1) }
+    if b == '%' { return tok(.Percent, start, start + 1) }
+    if b == '^' { return tok(.Caret, start, start + 1) }
+
+    if b == '~' && c == '*' { return tok(.TildeStar, start, start + 2) }
+    if b == '~' { return tok(.Tilde, start, start + 1) }
+
+    if b == '@' && c == '>' { return tok(.AtGt, start, start + 2) }
+    if b == '@' { return tok(.At, start, start + 1) }
+
+    if b == '?' && c == '&' { return tok(.QuestionAmp, start, start + 2) }
+    if b == '?' && c == '|' { return tok(.QuestionPipe, start, start + 2) }
+    if b == '?' { return tok(.Question, start, start + 1) }
+
+    if b == '#' { return tok(.Hash, start, start + 1) }
+    if b == '&' { return tok(.Amp, start, start + 1) }
+
+    tok(.Unknown, start, start + utf8_width(src, start))
+}
