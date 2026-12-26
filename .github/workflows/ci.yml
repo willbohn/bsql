@@ -84,6 +84,37 @@ jobs:
           grep -F -- "--- stdin" fmt.diff
           grep -F "SELECT 1;" fmt.diff
 
+          printf 'SELECT 1;\n' | ./bsql lint -
+          set +e
+          printf 'select 1;\n' | ./bsql lint - > lint.txt
+          lint_status=$?
+          printf 'select 1;\n' | ./bsql lint --format json - > lint.json
+          json_status=$?
+          printf 'select 1;\n' | ./bsql lint --fix - > lint.fixed
+          fix_status=$?
+          ./bsql lint --format sarif tests/fixtures/postgres.sql >/dev/null 2>sarif.err
+          sarif_status=$?
+          set -e
+          test "$lint_status" -eq 1
+          grep -F "BSQL001" lint.txt
+          test "$json_status" -eq 1
+          grep -F "\"rule\":\"BSQL001\"" lint.json
+          test "$fix_status" -eq 0
+          grep -F "SELECT 1;" lint.fixed
+          test "$sarif_status" -eq 2
+          grep -F "SARIF 2.1.0" sarif.err
+
+          lint_tmp=$(mktemp -d)
+          printf 'select 1;\n' > "$lint_tmp/q.sql"
+          set +e
+          ./bsql lint "$lint_tmp/q.sql"
+          file_lint_status=$?
+          set -e
+          test "$file_lint_status" -eq 1
+          ./bsql lint --fix "$lint_tmp/q.sql"
+          ./bsql lint "$lint_tmp/q.sql"
+          grep -F "SELECT 1;" "$lint_tmp/q.sql"
+
           tmp=$(mktemp -d)
           for pair in \
             "postgres:tests/fixtures/postgres.sql" \

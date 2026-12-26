@@ -1,0 +1,333 @@
+namespace bsql
+
+/// Lint and format configuration loaded from `bsql.toml`.
+pub struct Config {
+    pub dialect: Option<Dialect>,
+    pub max_line_length: u64,
+    pub indent_width: u64,
+    pub uppercase_keywords: bool,
+    pub select_rules: Vec<str>,
+    pub exclude_rules: Vec<str>,
+}
+
+/// Invalid `bsql.toml` contents or an unreadable config path.
+pub struct ConfigError {
+    pub message: str,
+}
+
+/// Canonical defaults: Postgres-unset dialect, 100-column lines, 4-space indent.
+pub fn Config.default() -> Config {
+    Config {
+        dialect: .None,
+        max_line_length: 100,
+        indent_width: 4,
+        uppercase_keywords: true,
+        select_rules: [],
+        exclude_rules: [],
+    }
+}
+
+/// True when `code` is enabled by `select_rules` / `exclude_rules`.
+///
+/// Empty `select_rules` enables every rule. `exclude_rules` always wins.
+/// `BSQL000` parse errors stay enabled unless they are explicitly excluded.
+pub fn Config.rule_enabled(cfg: Config, code: str) -> bool {
+    if rule_listed(cfg.exclude_rules, code) { return false }
+    if code == "BSQL000" { return true }
+    if cfg.select_rules.is_empty() { return true }
+    rule_listed(cfg.select_rules, code)
+}
+
+/// Parse a `bsql.toml` document. Unknown keys and type mismatches fail.
+pub fn parse_config(text: str) -> Config fails { ConfigError } {
+    let cfg = Config.default()
+    let i: u64 = 0
+    let n = text.len()
+    let line_no: u64 = 1
+    while i < n {
+        i = skip_ws_and_comments(text, i)
+        if i >= n { break }
+        if text.byte(i) == '\n' {
+            i += 1
+            line_no += 1
+            continue
+        }
+        if text.byte(i) == '\r' {
+            i += 1
+            continue
+        }
+        if text.byte(i) == '[' {
+            fail ConfigError { message: "bsql.toml line $line_no: tables are not supported" }
+        }
+        let key_start = i
+        i = scan_key(text, i)
+        if i == key_start {
+            fail ConfigError { message: "bsql.toml line $line_no: expected a key" }
+        }
+        let key = text[key_start..i].clone()
+        i = skip_inline_ws(text, i)
+        if i >= n || text.byte(i) != '=' {
+            fail ConfigError { message: "bsql.toml line $line_no: expected '=' after '$key'" }
+        }
+        i += 1
+        i = skip_inline_ws(text, i)
+        if i >= n || text.byte(i) == '\n' || text.byte(i) == '\r' || text.byte(i) == '#' {
+            fail ConfigError { message: "bsql.toml line $line_no: missing value for '$key'" }
+        }
+        if key == "dialect" {
+            let (v, next) = parse_toml_string(text, i, line_no)?
+            let parsed = Dialect.from_str(v)
+            if parsed is .Some(d) {
+                cfg.dialect = .Some(d)
+            } else {
+                fail ConfigError { message: "bsql.toml line $line_no: invalid dialect '$v'" }
+            }
+            i = next
+        } else if key == "max_line_length" {
+            let (v, next) = parse_toml_u64(text, i, line_no)?
+            if v == 0 {
+                fail ConfigError { message: "bsql.toml line $line_no: max_line_length must be > 0" }
+            }
+            cfg.max_line_length = v
+            i = next
+        } else if key == "indent_width" {
+            let (v, next) = parse_toml_u64(text, i, line_no)?
+            if v == 0 {
+                fail ConfigError { message: "bsql.toml line $line_no: indent_width must be > 0" }
+            }
+            cfg.indent_width = v
+            i = next
+        } else if key == "uppercase_keywords" {
+            let (v, next) = parse_toml_bool(text, i, line_no)?
+            cfg.uppercase_keywords = v
+            i = next
+        } else if key == "select_rules" {
+            let (v, next) = parse_toml_string_array(text, i, line_no)?
+            cfg.select_rules = v
+            i = next
+        } else if key == "exclude_rules" {
+            let (v, next) = parse_toml_string_array(text, i, line_no)?
+            cfg.exclude_rules = v
+            i = next
+        } else {
+            fail ConfigError { message: "bsql.toml line $line_no: unknown key '$key'" }
+        }
+        i = skip_inline_ws(text, i)
+        if i < n && text.byte(i) == '#' {
+            i = skip_line_comment(text, i)
+        }
+        if i < n && text.byte(i) != '\n' && text.byte(i) != '\r' {
+            fail ConfigError { message: "bsql.toml line $line_no: unexpected trailing input" }
+        }
+    }
+    cfg
+}
+
+/// Load `--config` path, or `./bsql.toml` when present, otherwise defaults.
+pub fn load_config(path: Option<str>) -> Config needs { std.sys.Fs } fails { ConfigError, std.sys.IoError, std.Malformed } {
+    if path is .Some(p) {
+        if !std.sys.Fs.exists(p)? {
+            fail ConfigError { message: "config file not found: $p" }
+        }
+        return parse_config(std.sys.Fs.read_text(p)?)?
+    }
+    if std.sys.Fs.exists("bsql.toml")? {
+        return parse_config(std.sys.Fs.read_text("bsql.toml")?)?
+    }
+    Config.default()
+}
+
+priv fn rule_listed(rules: Vec<str>, code: str) -> bool {
+    for r in rules {
+        if std.text.eq_ignore_ascii_case(r, code) { return true }
+        if std.text.eq_ignore_ascii_case(r, rule_name_of(code)) { return true }
+    }
+    false
+}
+
+priv fn rule_name_of(code: str) -> str {
+    if code == "BSQL000" { return "parse-error" }
+    if code == "BSQL001" { return "keyword-case" }
+    if code == "BSQL002" { return "trailing-whitespace" }
+    if code == "BSQL003" { return "final-newline" }
+    if code == "BSQL004" { return "no-tabs" }
+    if code == "BSQL005" { return "line-length" }
+    if code == "BSQL006" { return "select-star" }
+    if code == "BSQL007" { return "explicit-column-alias" }
+    if code == "BSQL008" { return "distinct-with-group-by" }
+    if code == "BSQL009" { return "positional-order-group" }
+    if code == "BSQL010" { return "unqualified-dml" }
+    if code == "BSQL011" { return "not-equal-style" }
+    if code == "BSQL012" { return "jinja-spacing" }
+    ""
+}
+
+priv fn skip_ws_and_comments(text: str, start: u64) -> u64 {
+    let i = start
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b == ' ' || b == '\t' {
+            i += 1
+        } else if b == '#' {
+            i = skip_line_comment(text, i)
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn skip_inline_ws(text: str, start: u64) -> u64 {
+    let i = start
+    let n = text.len()
+    while i < n && (text.byte(i) == ' ' || text.byte(i) == '\t') { i += 1 }
+    i
+}
+
+priv fn skip_line_comment(text: str, start: u64) -> u64 {
+    let i = start
+    let n = text.len()
+    while i < n && text.byte(i) != '\n' { i += 1 }
+    i
+}
+
+priv fn scan_key(text: str, start: u64) -> u64 {
+    let i = start
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { break }
+        i += 1
+    }
+    i
+}
+
+priv fn parse_toml_string(text: str, start: u64, line_no: u64) -> (str, u64) fails { ConfigError } {
+    if start >= text.len() || text.byte(start) != '"' {
+        fail ConfigError { message: "bsql.toml line $line_no: expected a string" }
+    }
+    let i = start + 1
+    let out = ""
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b == '"' { return (out, i + 1) }
+        if b == '\n' || b == '\r' {
+            fail ConfigError { message: "bsql.toml line $line_no: unterminated string" }
+        }
+        if b == '\\' {
+            if i + 1 >= n {
+                fail ConfigError { message: "bsql.toml line $line_no: unterminated string" }
+            }
+            let e = text.byte(i + 1)
+            if e == '"' || e == '\\' {
+                out.push(text[i + 1..i + 2])
+            } else if e == 'n' {
+                out.push("\n")
+            } else if e == 't' {
+                out.push("\t")
+            } else {
+                fail ConfigError { message: "bsql.toml line $line_no: invalid string escape" }
+            }
+            i += 2
+        } else {
+            let w = utf8_width_cfg(text, i)
+            out.push(text[i..i + w])
+            i += w
+        }
+    }
+    fail ConfigError { message: "bsql.toml line $line_no: unterminated string" }
+}
+
+priv fn parse_toml_u64(text: str, start: u64, line_no: u64) -> (u64, u64) fails { ConfigError } {
+    let i = start
+    let n = text.len()
+    if i >= n || text.byte(i) < '0' || text.byte(i) > '9' {
+        fail ConfigError { message: "bsql.toml line $line_no: expected an integer" }
+    }
+    while i < n && text.byte(i) >= '0' && text.byte(i) <= '9' { i += 1 }
+    let raw = text[start..i].clone()
+    let parsed = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } => {
+            fail ConfigError { message: "bsql.toml line $line_no: invalid integer" }
+        },
+        std.Overflow { .. } => {
+            fail ConfigError { message: "bsql.toml line $line_no: integer overflow" }
+        },
+    }
+    (parsed, i)
+}
+
+priv fn parse_toml_bool(text: str, start: u64, line_no: u64) -> (bool, u64) fails { ConfigError } {
+    if starts_word(text, start, "true") { return (true, start + 4) }
+    if starts_word(text, start, "false") { return (false, start + 5) }
+    fail ConfigError { message: "bsql.toml line $line_no: expected true or false" }
+}
+
+priv fn parse_toml_string_array(text: str, start: u64, line_no: u64) -> (Vec<str>, u64) fails { ConfigError } {
+    if start >= text.len() || text.byte(start) != '[' {
+        fail ConfigError { message: "bsql.toml line $line_no: expected an array of strings" }
+    }
+    let i = start + 1
+    let out: Vec<str> = []
+    let n = text.len()
+    i = skip_array_ws(text, i)
+    if i < n && text.byte(i) == ']' { return (out, i + 1) }
+    while true {
+        i = skip_array_ws(text, i)
+        let (v, next) = parse_toml_string(text, i, line_no)?
+        out.push(v)
+        i = skip_array_ws(text, next)
+        if i >= n {
+            fail ConfigError { message: "bsql.toml line $line_no: unterminated array" }
+        }
+        if text.byte(i) == ']' { return (out, i + 1) }
+        if text.byte(i) != ',' {
+            fail ConfigError { message: "bsql.toml line $line_no: expected ',' or ']' in array" }
+        }
+        i += 1
+        i = skip_array_ws(text, i)
+        if i < n && text.byte(i) == ']' { return (out, i + 1) }
+    }
+    (out, i)
+}
+
+priv fn skip_array_ws(text: str, start: u64) -> u64 {
+    let i = start
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1
+        } else if b == '#' {
+            i = skip_line_comment(text, i)
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn starts_word(text: str, start: u64, word: str) -> bool {
+    let n = word.len()
+    if start + n > text.len() { return false }
+    if text[start..start + n] != word { return false }
+    if start + n == text.len() { return true }
+    let b = text.byte(start + n)
+    !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_')
+}
+
+priv fn utf8_width_cfg(src: str, i: u64) -> u64 {
+    let n = src.len()
+    if i >= n { return 0 }
+    if !src.is_char_boundary(i) {
+        let j = i + 1
+        while j < n && !src.is_char_boundary(j) { j += 1 }
+        return j - i
+    }
+    let b = src.byte(i)
+    let w: u64 = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+    if i + w > n { n - i } else { w }
+}

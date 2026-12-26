@@ -1,0 +1,1066 @@
+namespace bsql
+
+/// Append enabled BSQL001–BSQL012 findings for `src`.
+pub fn collect_rule_diagnostics(src: str, dialect: Dialect, cfg: Config, cst: Cst, parse_diags: Vec<ParseDiagnostic>, mut out: Vec<Diagnostic>) {
+    let tokens = cst.tokens.clone()
+    if cfg.rule_enabled("BSQL001") && cfg.uppercase_keywords {
+        rule_keyword_case(src, cst, tokens, mut out)
+    }
+    if cfg.rule_enabled("BSQL002") {
+        rule_trailing_whitespace(src, tokens, mut out)
+    }
+    if cfg.rule_enabled("BSQL003") {
+        rule_final_newline(src, mut out)
+    }
+    if cfg.rule_enabled("BSQL004") {
+        rule_no_tabs(src, tokens, cfg.indent_width, mut out)
+    }
+    if cfg.rule_enabled("BSQL005") {
+        rule_line_length(src, cfg.max_line_length, mut out)
+    }
+    if cfg.rule_enabled("BSQL006") {
+        rule_select_star(src, cst, mut out)
+    }
+    if cfg.rule_enabled("BSQL007") {
+        rule_explicit_alias(src, cst, parse_diags, mut out)
+    }
+    if cfg.rule_enabled("BSQL008") {
+        rule_distinct_group(src, cst, mut out)
+    }
+    if cfg.rule_enabled("BSQL009") {
+        rule_positional(src, cst, mut out)
+    }
+    if cfg.rule_enabled("BSQL010") {
+        rule_unqualified_dml(src, cst, mut out)
+    }
+    if cfg.rule_enabled("BSQL011") {
+        rule_not_equal(src, tokens, mut out)
+    }
+    if cfg.rule_enabled("BSQL012") {
+        rule_jinja_spacing(src, tokens, mut out)
+    }
+    let _ = dialect
+}
+
+priv fn rule_keyword_case(src: str, cst: Cst, tokens: Vec<Token>, mut out: Vec<Diagnostic>) {
+    let ident = ident_token_mask(cst)
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i]
+        if tok.kind is .Word {
+            let raw = token_text(src, tok).to_owned()
+            let in_ident = ident.get_cloned(i) ?? false
+            if !in_ident && is_lint_keyword(raw) {
+                let upper = std.text.ascii_upper_str(raw)
+                if raw != upper {
+                    out.push(Diagnostic {
+                        rule: "BSQL001",
+                        severity: .Warning,
+                        span: tok.span,
+                        message: "keyword '$raw' must be uppercase",
+                        fix: .Some(Edit { span: tok.span, replacement: upper }),
+                    })
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn rule_trailing_whitespace(src: str, tokens: Vec<Token>, mut out: Vec<Diagnostic>) {
+    let n = src.len()
+    let line_start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        let at_end = i == n
+        let is_nl = !at_end && (src.byte(i) == '\n' || (src.byte(i) == '\r' && i + 1 < n && src.byte(i + 1) == '\n') || src.byte(i) == '\r')
+        if at_end || is_nl {
+            let line_end = i
+            let trim = line_end
+            while trim > line_start {
+                let b = src.byte(trim - 1)
+                if b == ' ' || b == '\t' { trim -= 1 } else { break }
+            }
+            if trim < line_end && !range_protected(tokens, trim, line_end) {
+                out.push(Diagnostic {
+                    rule: "BSQL002",
+                    severity: .Warning,
+                    span: Span { start: trim.to_u32(), len: (line_end - trim).to_u32() },
+                    message: "trailing whitespace",
+                    fix: .Some(Edit { span: Span { start: trim.to_u32(), len: (line_end - trim).to_u32() }, replacement: "" }),
+                })
+            }
+            if at_end { break }
+            if src.byte(i) == '\r' && i + 1 < n && src.byte(i + 1) == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+            line_start = i
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn rule_final_newline(src: str, mut out: Vec<Diagnostic>) {
+    if src.is_empty() { return }
+    let n = src.len()
+    if src.byte(n - 1) != '\n' {
+        out.push(Diagnostic {
+            rule: "BSQL003",
+            severity: .Warning,
+            span: Span { start: n.to_u32(), len: 0 },
+            message: "file must end with a newline",
+            fix: .Some(Edit { span: Span { start: n.to_u32(), len: 0 }, replacement: "\n" }),
+        })
+        return
+    }
+    let end = n
+    let body = n - 1
+    if body > 0 && src.byte(body - 1) == '\r' { body -= 1 }
+    let extra = body
+    while extra > 0 {
+        let b = src.byte(extra - 1)
+        if b == '\n' {
+            extra -= 1
+            if extra > 0 && src.byte(extra - 1) == '\r' { extra -= 1 }
+        } else {
+            break
+        }
+    }
+    if extra < body {
+        let start = extra
+        out.push(Diagnostic {
+            rule: "BSQL003",
+            severity: .Warning,
+            span: Span { start: start.to_u32(), len: (end - start).to_u32() },
+            message: "file must end with a single newline",
+            fix: .Some(Edit { span: Span { start: start.to_u32(), len: (end - start).to_u32() }, replacement: "\n" }),
+        })
+    }
+}
+
+priv fn rule_no_tabs(src: str, tokens: Vec<Token>, indent_width: u64, mut out: Vec<Diagnostic>) {
+    let i: u64 = 0
+    let n = src.len()
+    let spaces = tab_spaces(indent_width)
+    while i < n {
+        if src.byte(i) == '\t' && !offset_protected_tab(tokens, i) {
+            out.push(Diagnostic {
+                rule: "BSQL004",
+                severity: .Warning,
+                span: Span { start: i.to_u32(), len: 1 },
+                message: "hard tab character",
+                fix: .Some(Edit { span: Span { start: i.to_u32(), len: 1 }, replacement: spaces.clone() }),
+            })
+        }
+        i += 1
+    }
+}
+
+priv fn rule_line_length(src: str, max_len: u64, mut out: Vec<Diagnostic>) {
+    let n = src.len()
+    let line_start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        let at_end = i == n
+        let is_nl = !at_end && (src.byte(i) == '\n' || src.byte(i) == '\r')
+        if at_end || is_nl {
+            let width = char_count(src, line_start, i)
+            if width > max_len {
+                out.push(Diagnostic {
+                    rule: "BSQL005",
+                    severity: .Warning,
+                    span: Span { start: line_start.to_u32(), len: (i - line_start).to_u32() },
+                    message: "line exceeds $max_len characters",
+                    fix: .None,
+                })
+            }
+            if at_end { break }
+            if src.byte(i) == '\r' && i + 1 < n && src.byte(i + 1) == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+            line_start = i
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn rule_select_star(src: str, cst: Cst, mut out: Vec<Diagnostic>) {
+    let exists_selects = exists_select_nodes(cst, src)
+    for node in cst.nodes {
+        if node.kind is .SelectItem {
+            if select_item_is_star(cst, node) && !node_in_set(exists_selects, enclosing_select(cst, node)) {
+                out.push(Diagnostic {
+                    rule: "BSQL006",
+                    severity: .Warning,
+                    span: node.span,
+                    message: "avoid SELECT *",
+                    fix: .None,
+                })
+            }
+        }
+    }
+}
+
+priv fn rule_explicit_alias(src: str, cst: Cst, parse_diags: Vec<ParseDiagnostic>, mut out: Vec<Diagnostic>) {
+    for node in cst.nodes {
+        if node.kind is .SelectItem {
+            if item_has_parse_error(cst, node, parse_diags) { continue }
+            if alias_without_as(cst, src, node) is .Some(alias) {
+                out.push(Diagnostic {
+                    rule: "BSQL007",
+                    severity: .Warning,
+                    span: alias.span,
+                    message: "column alias requires explicit AS",
+                    fix: .Some(Edit { span: Span { start: alias_insert_at(cst, alias), len: 0 }, replacement: "AS " }),
+                })
+            }
+        }
+    }
+}
+
+priv fn rule_distinct_group(src: str, cst: Cst, mut out: Vec<Diagnostic>) {
+    for node in cst.nodes {
+        if node.kind is .SelectStmt {
+            if select_has_distinct(cst, src, node) && !select_has_distinct_on(cst, src, node) && select_has_group_by(cst, node) {
+                if distinct_span(cst, src, node) is .Some(sp) {
+                    out.push(Diagnostic {
+                        rule: "BSQL008",
+                        severity: .Warning,
+                        span: sp,
+                        message: "SELECT DISTINCT is redundant with GROUP BY",
+                        fix: .None,
+                    })
+                }
+            }
+        }
+    }
+    let _ = src
+}
+
+priv fn rule_positional(src: str, cst: Cst, mut out: Vec<Diagnostic>) {
+    for node in cst.nodes {
+        if node.kind is .GroupByClause {
+            flag_group_positional(src, cst, node, mut out)
+        } else if node.kind is .OrderByClause {
+            flag_order_positional(src, cst, node, mut out)
+        }
+    }
+}
+
+priv fn rule_unqualified_dml(src: str, cst: Cst, mut out: Vec<Diagnostic>) {
+    for node in cst.nodes {
+        if node.kind is .DeleteStmt || node.kind is .UpdateStmt {
+            if !stmt_has_where(cst, node) {
+                let kind = if node.kind is .DeleteStmt { "DELETE" } else { "UPDATE" }
+                out.push(Diagnostic {
+                    rule: "BSQL010",
+                    severity: .Error,
+                    span: node.span,
+                    message: "$kind without WHERE",
+                    fix: .None,
+                })
+            }
+        }
+    }
+    let _ = src
+}
+
+priv fn rule_not_equal(src: str, tokens: Vec<Token>, mut out: Vec<Diagnostic>) {
+    for tok in tokens {
+        if tok.kind is .NotEq {
+            out.push(Diagnostic {
+                rule: "BSQL011",
+                severity: .Warning,
+                span: tok.span,
+                message: "use <> instead of !=",
+                fix: .Some(Edit { span: tok.span, replacement: "<>" }),
+            })
+        }
+    }
+    let _ = src
+}
+
+priv fn rule_jinja_spacing(src: str, tokens: Vec<Token>, mut out: Vec<Diagnostic>) {
+    for tok in tokens {
+        if tok.kind is .JinjaExpr || tok.kind is .JinjaStmt || tok.kind is .JinjaComment {
+            let raw = token_text(src, tok).to_owned()
+            if jinja_needs_space(raw) {
+                let fixed = jinja_fix(raw)
+                out.push(Diagnostic {
+                    rule: "BSQL012",
+                    severity: .Warning,
+                    span: tok.span,
+                    message: "Jinja delimiters need a single inner space",
+                    fix: .Some(Edit { span: tok.span, replacement: fixed }),
+                })
+            }
+        }
+    }
+}
+
+priv fn ident_token_mask(cst: Cst) -> Vec<bool> {
+    let mask: Vec<bool> = []
+    for _t in cst.tokens { mask.push(false) }
+    mark_ident_nodes(cst, cst.root, false, mut mask)
+    mask
+}
+
+priv fn mark_ident_nodes(cst: Cst, nidx: u32, in_ident: bool, mut mask: Vec<bool>) {
+    if cst.nodes.get_cloned(nidx.to_u64()) is .Some(node) {
+        let now = in_ident || node.kind is .IdentExpr || node.kind is .PathExpr || node.kind is .TypeName
+        let i: u64 = 0
+        while i < node.child_len.to_u64() {
+            let at = node.child_start.to_u64() + i
+            if cst.children.get_cloned(at) is .Some(child) {
+                match child {
+                    .Token(t) => {
+                        if now {
+                            if mask.get_cloned(t.to_u64()) is .Some(_) {
+                                mask[t.to_u64()] = true
+                            }
+                        }
+                    },
+                    .Node(n) => mark_ident_nodes(cst, n, now, mut mask),
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn range_protected(tokens: Vec<Token>, start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    for tok in tokens {
+        if token_protects_trail(tok.kind) {
+            let a = tok.span.start.to_u64()
+            let b = a + tok.span.len.to_u64()
+            if start < b && end > a { return true }
+        }
+    }
+    false
+}
+
+priv fn token_protects_trail(kind: TokenKind) -> bool {
+    match kind {
+        .StringLiteral => true,
+        .UnterminatedString => true,
+        .BlockComment => true,
+        .UnterminatedComment => true,
+        .JinjaExpr => true,
+        .JinjaStmt => true,
+        .JinjaComment => true,
+        .UnterminatedJinja => true,
+        .Whitespace => false,
+        .Newline => false,
+        .LineComment => false,
+        .Word => false,
+        .QuotedIdent => true,
+        .NumberLiteral => false,
+        .Param => false,
+        .LParen => false,
+        .RParen => false,
+        .LBracket => false,
+        .RBracket => false,
+        .LBrace => false,
+        .RBrace => false,
+        .Comma => false,
+        .Semi => false,
+        .Dot => false,
+        .Colon => false,
+        .ColonColon => false,
+        .ColonEq => false,
+        .Arrow => false,
+        .Arrow2 => false,
+        .HashArrow => false,
+        .HashArrow2 => false,
+        .FatArrow => false,
+        .Concat => false,
+        .Eq => false,
+        .NotEq => false,
+        .LtGt => false,
+        .Lt => false,
+        .LtEq => false,
+        .Gt => false,
+        .GtEq => false,
+        .Plus => false,
+        .Minus => false,
+        .Star => false,
+        .Slash => false,
+        .Percent => false,
+        .Caret => false,
+        .Tilde => false,
+        .NotTilde => false,
+        .TildeStar => false,
+        .NotTildeStar => false,
+        .AtGt => false,
+        .LtAt => false,
+        .Question => false,
+        .QuestionAmp => false,
+        .QuestionPipe => false,
+        .Hash => false,
+        .Amp => false,
+        .Pipe => false,
+        .LtLt => false,
+        .GtGt => false,
+        .Bang => false,
+        .At => false,
+        .Unknown => false,
+    }
+}
+
+priv fn offset_protected_tab(tokens: Vec<Token>, offset: u64) -> bool {
+    for tok in tokens {
+        if token_protects_tab(tok.kind) {
+            let a = tok.span.start.to_u64()
+            let b = a + tok.span.len.to_u64()
+            if offset >= a && offset < b { return true }
+        }
+    }
+    false
+}
+
+priv fn token_protects_tab(kind: TokenKind) -> bool {
+    match kind {
+        .StringLiteral => true,
+        .UnterminatedString => true,
+        .LineComment => true,
+        .BlockComment => true,
+        .UnterminatedComment => true,
+        .JinjaExpr => true,
+        .JinjaStmt => true,
+        .JinjaComment => true,
+        .UnterminatedJinja => true,
+        .QuotedIdent => true,
+        .Whitespace => false,
+        .Newline => false,
+        .Word => false,
+        .NumberLiteral => false,
+        .Param => false,
+        .LParen => false,
+        .RParen => false,
+        .LBracket => false,
+        .RBracket => false,
+        .LBrace => false,
+        .RBrace => false,
+        .Comma => false,
+        .Semi => false,
+        .Dot => false,
+        .Colon => false,
+        .ColonColon => false,
+        .ColonEq => false,
+        .Arrow => false,
+        .Arrow2 => false,
+        .HashArrow => false,
+        .HashArrow2 => false,
+        .FatArrow => false,
+        .Concat => false,
+        .Eq => false,
+        .NotEq => false,
+        .LtGt => false,
+        .Lt => false,
+        .LtEq => false,
+        .Gt => false,
+        .GtEq => false,
+        .Plus => false,
+        .Minus => false,
+        .Star => false,
+        .Slash => false,
+        .Percent => false,
+        .Caret => false,
+        .Tilde => false,
+        .NotTilde => false,
+        .TildeStar => false,
+        .NotTildeStar => false,
+        .AtGt => false,
+        .LtAt => false,
+        .Question => false,
+        .QuestionAmp => false,
+        .QuestionPipe => false,
+        .Hash => false,
+        .Amp => false,
+        .Pipe => false,
+        .LtLt => false,
+        .GtGt => false,
+        .Bang => false,
+        .At => false,
+        .Unknown => false,
+    }
+}
+
+priv fn tab_spaces(width: u64) -> str {
+    let n = if width == 0 { 4 } else { width }
+    let out = ""
+    let i: u64 = 0
+    while i < n {
+        out.push(" ")
+        i += 1
+    }
+    out
+}
+
+priv fn char_count(src: str, start: u64, end: u64) -> u64 {
+    let i = start
+    let n: u64 = 0
+    while i < end && i < src.len() {
+        let w = utf8_width_rule(src, i)
+        i += if w == 0 { 1 } else { w }
+        n += 1
+    }
+    n
+}
+
+priv fn utf8_width_rule(src: str, i: u64) -> u64 {
+    let n = src.len()
+    if i >= n { return 0 }
+    if !src.is_char_boundary(i) {
+        let j = i + 1
+        while j < n && !src.is_char_boundary(j) { j += 1 }
+        return j - i
+    }
+    let b = src.byte(i)
+    let w: u64 = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+    if i + w > n { n - i } else { w }
+}
+
+priv fn select_item_is_star(cst: Cst, node: CstNode) -> bool {
+    let i: u64 = 0
+    while i < node.child_len.to_u64() {
+        let at = node.child_start.to_u64() + i
+        if cst.children.get_cloned(at) is .Some(child) {
+            match child {
+                .Token(t) => {
+                    if cst.tokens.get_cloned(t.to_u64()) is .Some(tok) {
+                        if tok.kind is .Star { return true }
+                    }
+                },
+                .Node(n) => {
+                    if cst.nodes.get_cloned(n.to_u64()) is .Some(ch) {
+                        if ch.kind is .StarExpr { return true }
+                    }
+                },
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn exists_select_nodes(cst: Cst, src: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < cst.nodes.len() {
+        if cst.nodes[i].kind is .UnaryExpr && unary_is_exists(cst, src, cst.nodes[i]) {
+            collect_selects_under(cst, i.to_u32(), mut out)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn unary_is_exists(cst: Cst, src: str, node: CstNode) -> bool {
+    let i: u64 = 0
+    while i < node.child_len.to_u64() {
+        let at = node.child_start.to_u64() + i
+        if cst.children.get_cloned(at) is .Some(child) {
+            match child {
+                .Token(t) => {
+                    if cst.tokens.get_cloned(t.to_u64()) is .Some(tok) {
+                        if tok.kind is .Word && std.text.eq_ignore_ascii_case(token_text(src, tok), "EXISTS") {
+                            return true
+                        }
+                    }
+                },
+                .Node(_) => {},
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn collect_selects_under(cst: Cst, nidx: u32, mut out: Vec<u32>) {
+    if cst.nodes.get_cloned(nidx.to_u64()) is .Some(node) {
+        if node.kind is .SelectStmt { out.push(nidx) }
+        let i: u64 = 0
+        while i < node.child_len.to_u64() {
+            let at = node.child_start.to_u64() + i
+            if cst.children.get_cloned(at) is .Some(child) {
+                match child {
+                    .Token(_) => {},
+                    .Node(n) => collect_selects_under(cst, n, mut out),
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn enclosing_select(cst: Cst, item: CstNode) -> u32 {
+    let found: u32 = 0
+    let best: u32 = std.u32.MAX
+    let i: u64 = 0
+    while i < cst.nodes.len() {
+        let node = cst.nodes[i]
+        if node.kind is .SelectStmt && span_contains(node.span, item.span) {
+            if node.span.len <= best {
+                best = node.span.len
+                found = i.to_u32()
+            }
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn span_contains(outer: Span, inner: Span) -> bool {
+    let a = outer.start
+    let b = outer.start + outer.len
+    inner.start >= a && inner.start + inner.len <= b
+}
+
+priv fn node_in_set(ids: Vec<u32>, id: u32) -> bool {
+    for n in ids {
+        if n == id { return true }
+    }
+    false
+}
+
+priv fn item_has_parse_error(cst: Cst, item: CstNode, parse_diags: Vec<ParseDiagnostic>) -> bool {
+    if node_contains_error(cst, item) { return true }
+    if span_overlaps_parse_error(item.span, parse_diags) { return true }
+    if enclosing_statement(cst, item) is .Some(stmt) {
+        if node_contains_error(cst, stmt) { return true }
+        if span_overlaps_parse_error(stmt.span, parse_diags) { return true }
+    }
+    false
+}
+
+priv fn enclosing_statement(cst: Cst, item: CstNode) -> Option<CstNode> {
+    let found: Option<CstNode> = .None
+    let best: u32 = std.u32.MAX
+    for node in cst.nodes {
+        if node.kind is .Statement && span_contains(node.span, item.span) {
+            if node.span.len <= best {
+                best = node.span.len
+                found = .Some(node)
+            }
+        }
+    }
+    found
+}
+
+priv fn node_contains_error(cst: Cst, node: CstNode) -> bool {
+    if node.kind is .ErrorNode { return true }
+    let i: u64 = 0
+    while i < node.child_len.to_u64() {
+        let at = node.child_start.to_u64() + i
+        if cst.children.get_cloned(at) is .Some(child) {
+            match child {
+                .Token(_) => {},
+                .Node(n) => {
+                    if cst.nodes.get_cloned(n.to_u64()) is .Some(ch) {
+                        if node_contains_error(cst, ch) { return true }
+                    }
+                },
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn span_overlaps_parse_error(span: Span, parse_diags: Vec<ParseDiagnostic>) -> bool {
+    let a = span.start
+    let b = span.start + span.len
+    for d in parse_diags {
+        let c = d.span.start
+        let e = d.span.start + d.span.len
+        if d.span.len == 0 {
+            if c >= a && c <= b { return true }
+        } else if c < b && e > a {
+            return true
+        }
+    }
+    false
+}
+
+priv fn alias_without_as(cst: Cst, src: str, item: CstNode) -> Option<CstNode> {
+    let i: u64 = 0
+    while i < item.child_len.to_u64() {
+        let at = item.child_start.to_u64() + i
+        if cst.children.get_cloned(at) is .Some(child) {
+            match child {
+                .Token(_) => {},
+                .Node(n) => {
+                    if cst.nodes.get_cloned(n.to_u64()) is .Some(alias) {
+                        if alias.kind is .Alias && !alias_has_as(cst, src, alias) {
+                            return .Some(alias)
+                        }
+                    }
+                },
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn alias_insert_at(cst: Cst, alias: CstNode) -> u32 {
+    let i: u64 = 0
+    while i < alias.child_len.to_u64() {
+        let at = alias.child_start.to_u64() + i
+        if cst.children.get_cloned(at) is .Some(child) {
+            match child {
+                .Token(t) => {
+                    if cst.tokens.get_cloned(t.to_u64()) is .Some(tok) {
+                        if !tok.kind.is_trivia() { return tok.span.start }
+                    }
+                },
+                .Node(n) => {
+                    if cst.nodes.get_cloned(n.to_u64()) is .Some(ch) {
+                        return alias_insert_at(cst, ch)
+                    }
+                },
+            }
+        }
+        i += 1
+    }
+    alias.span.start
+}
+
+priv fn alias_has_as(cst: Cst, src: str, alias: CstNode) -> bool {
+    let i: u64 = 0
+    while i < alias.child_len.to_u64() {
+        let at = alias.child_start.to_u64() + i
+        if cst.children.get_cloned(at) is .Some(child) {
+            match child {
+                .Token(t) => {
+                    if cst.tokens.get_cloned(t.to_u64()) is .Some(tok) {
+                        if tok.kind is .Word && std.text.eq_ignore_ascii_case(token_text(src, tok), "AS") {
+                            return true
+                        }
+                    }
+                },
+                .Node(_) => {},
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn select_has_distinct_on(cst: Cst, src: str, stmt: CstNode) -> bool {
+    if child_clause(cst, stmt, .SelectClause) is .Some(cl) {
+        let seen_distinct = false
+        let i: u64 = 0
+        while i < cl.child_len.to_u64() {
+            let at = cl.child_start.to_u64() + i
+            if cst.children.get_cloned(at) is .Some(child) {
+                match child {
+                    .Token(t) => {
+                        if cst.tokens.get_cloned(t.to_u64()) is .Some(tok) {
+                            if tok.kind is .Word && std.text.eq_ignore_ascii_case(token_text(src, tok), "DISTINCT") {
+                                seen_distinct = true
+                            } else if seen_distinct && tok.kind is .Word && std.text.eq_ignore_ascii_case(token_text(src, tok), "ON") {
+                                return true
+                            } else if seen_distinct && tok.kind is .Word {
+                                return false
+                            }
+                        }
+                    },
+                    .Node(_) => {
+                        if seen_distinct { return false }
+                    },
+                }
+            }
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn select_has_distinct(cst: Cst, src: str, stmt: CstNode) -> bool {
+    if child_clause(cst, stmt, .SelectClause) is .Some(cl) {
+        let i: u64 = 0
+        while i < cl.child_len.to_u64() {
+            let at = cl.child_start.to_u64() + i
+            if cst.children.get_cloned(at) is .Some(child) {
+                match child {
+                    .Token(t) => {
+                        if cst.tokens.get_cloned(t.to_u64()) is .Some(tok) {
+                            if tok.kind is .Word && std.text.eq_ignore_ascii_case(token_text(src, tok), "DISTINCT") {
+                                return true
+                            }
+                        }
+                    },
+                    .Node(_) => {},
+                }
+            }
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn select_has_group_by(cst: Cst, stmt: CstNode) -> bool {
+    child_clause(cst, stmt, .GroupByClause).is_some()
+}
+
+priv fn distinct_span(cst: Cst, src: str, stmt: CstNode) -> Option<Span> {
+    if child_clause(cst, stmt, .SelectClause) is .Some(cl) {
+        let i: u64 = 0
+        while i < cl.child_len.to_u64() {
+            let at = cl.child_start.to_u64() + i
+            if cst.children.get_cloned(at) is .Some(child) {
+                match child {
+                    .Token(t) => {
+                        if cst.tokens.get_cloned(t.to_u64()) is .Some(tok) {
+                            if tok.kind is .Word && std.text.eq_ignore_ascii_case(token_text(src, tok), "DISTINCT") {
+                                return .Some(tok.span)
+                            }
+                        }
+                    },
+                    .Node(_) => {},
+                }
+            }
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn child_clause(cst: Cst, stmt: CstNode, kind: NodeKind) -> Option<CstNode> {
+    let i: u64 = 0
+    while i < stmt.child_len.to_u64() {
+        let at = stmt.child_start.to_u64() + i
+        if cst.children.get_cloned(at) is .Some(child) {
+            match child {
+                .Token(_) => {},
+                .Node(n) => {
+                    if cst.nodes.get_cloned(n.to_u64()) is .Some(ch) {
+                        if ch.kind == kind { return .Some(ch) }
+                    }
+                },
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn flag_group_positional(src: str, cst: Cst, node: CstNode, mut out: Vec<Diagnostic>) {
+    let i: u64 = 0
+    while i < node.child_len.to_u64() {
+        let at = node.child_start.to_u64() + i
+        if cst.children.get_cloned(at) is .Some(child) {
+            match child {
+                .Token(_) => {},
+                .Node(n) => {
+                    if cst.nodes.get_cloned(n.to_u64()) is .Some(ch) {
+                        if expr_is_bare_positional(cst, src, ch) {
+                            push_positional(ch.span, mut out)
+                        }
+                    }
+                },
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn flag_order_positional(src: str, cst: Cst, node: CstNode, mut out: Vec<Diagnostic>) {
+    let i: u64 = 0
+    while i < node.child_len.to_u64() {
+        let at = node.child_start.to_u64() + i
+        if cst.children.get_cloned(at) is .Some(child) {
+            match child {
+                .Token(_) => {},
+                .Node(n) => {
+                    if cst.nodes.get_cloned(n.to_u64()) is .Some(ch) {
+                        if ch.kind is .OrderItem {
+                            if order_item_positional_span(cst, src, ch) is .Some(sp) {
+                                push_positional(sp, mut out)
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn push_positional(span: Span, mut out: Vec<Diagnostic>) {
+    out.push(Diagnostic {
+        rule: "BSQL009",
+        severity: .Warning,
+        span,
+        message: "positional reference in ORDER BY or GROUP BY",
+        fix: .None,
+    })
+}
+
+priv fn order_item_positional_span(cst: Cst, src: str, node: CstNode) -> Option<Span> {
+    let i: u64 = 0
+    while i < node.child_len.to_u64() {
+        let at = node.child_start.to_u64() + i
+        if cst.children.get_cloned(at) is .Some(child) {
+            match child {
+                .Token(_) => {},
+                .Node(n) => {
+                    if cst.nodes.get_cloned(n.to_u64()) is .Some(ch) {
+                        if expr_is_bare_positional(cst, src, ch) { return .Some(ch.span) }
+                        return .None
+                    }
+                },
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn expr_is_bare_positional(cst: Cst, src: str, node: CstNode) -> bool {
+    if node.kind is .LiteralExpr {
+        return literal_is_integer(cst, src, node)
+    }
+    if node.kind is .ParenExpr {
+        return paren_is_bare_positional(cst, src, node)
+    }
+    false
+}
+
+priv fn paren_is_bare_positional(cst: Cst, src: str, node: CstNode) -> bool {
+    let found = false
+    let inner: Option<CstNode> = .None
+    let i: u64 = 0
+    while i < node.child_len.to_u64() {
+        let at = node.child_start.to_u64() + i
+        if cst.children.get_cloned(at) is .Some(child) {
+            match child {
+                .Token(_) => {},
+                .Node(n) => {
+                    if cst.nodes.get_cloned(n.to_u64()) is .Some(ch) {
+                        if found { return false }
+                        inner = .Some(ch)
+                        found = true
+                    }
+                },
+            }
+        }
+        i += 1
+    }
+    if inner is .Some(ch) { expr_is_bare_positional(cst, src, ch) } else { false }
+}
+
+priv fn literal_is_integer(cst: Cst, src: str, node: CstNode) -> bool {
+    let i: u64 = 0
+    let saw = false
+    while i < node.child_len.to_u64() {
+        let at = node.child_start.to_u64() + i
+        if cst.children.get_cloned(at) is .Some(child) {
+            match child {
+                .Token(t) => {
+                    if cst.tokens.get_cloned(t.to_u64()) is .Some(tok) {
+                        if tok.kind is .NumberLiteral {
+                            let text = token_text(src, tok)
+                            if !is_plain_integer(text) { return false }
+                            saw = true
+                        } else if !tok.kind.is_trivia() {
+                            return false
+                        }
+                    }
+                },
+                .Node(_) => return false,
+            }
+        }
+        i += 1
+    }
+    saw
+}
+
+priv fn is_plain_integer(text: view str) -> bool {
+    if text.is_empty() { return false }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn stmt_has_where(cst: Cst, stmt: CstNode) -> bool {
+    child_clause(cst, stmt, .WhereClause).is_some()
+}
+
+priv fn jinja_needs_space(raw: str) -> bool {
+    jinja_fix(raw) != raw
+}
+
+priv fn jinja_fix(raw: str) -> str {
+    if raw.len() < 4 { return raw.clone() }
+    let open2 = raw[0..2].clone()
+    let close2 = raw[raw.len() - 2..raw.len()].clone()
+    let ok_open = open2 == "{{" || open2 == "{%" || open2 == "{#"
+    let ok_close = (open2 == "{{" && close2 == "}}") || (open2 == "{%" && close2 == "%}") || (open2 == "{#" && close2 == "#}")
+    if !ok_open || !ok_close { return raw.clone() }
+    let i: u64 = 2
+    let left_dash = false
+    if i < raw.len() - 2 && raw.byte(i) == '-' {
+        left_dash = true
+        i += 1
+    }
+    let end = raw.len() - 2
+    let right_dash = false
+    if end > i && raw.byte(end - 1) == '-' {
+        right_dash = true
+        end -= 1
+    }
+    if end < i { return raw.clone() }
+    let core = raw[i..end].trim()
+    if core.is_empty() && (left_dash || right_dash) { return raw.clone() }
+    let out = open2.clone()
+    if left_dash { out.push("-") }
+    if core.is_empty() {
+        if !left_dash && !right_dash { out.push(" ") }
+    } else {
+        out.push(" ")
+        out.push(core)
+        out.push(" ")
+    }
+    if right_dash { out.push("-") }
+    out.push(close2)
+    out
+}
+
+priv fn is_lint_keyword(s: str) -> bool {
+    let kws = [
+        "ALL", "ALTER", "AND", "ANY", "ARRAY", "AS", "ASC", "BETWEEN", "BOTH", "BY",
+        "CASE", "CAST", "CHECK", "COLLATE", "COLUMN", "CONFLICT", "CONSTRAINT", "CREATE",
+        "CROSS", "CURRENT", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "DATABASE",
+        "DEFAULT", "DELETE", "DESC", "DISTINCT", "DO", "DROP", "ELSE", "END", "ESCAPE",
+        "EXCEPT", "EXCLUDE", "EXISTS", "FALSE", "FETCH", "FILTER", "FIRST", "FOLLOWING",
+        "FOR", "FOREIGN", "FROM", "FULL", "GLOB", "GROUP", "GROUPS", "HAVING", "IF",
+        "ILIKE", "IN", "INDEX", "INNER", "INSERT", "INTERSECT", "INTERVAL", "INTO", "IS",
+        "JOIN", "LAST", "LATERAL", "LEFT", "LIKE", "LIMIT", "MERGE", "NATURAL",
+        "NOT", "NOTHING", "NULL", "NULLS", "OFFSET", "ON", "ONLY", "OR", "ORDER", "OUTER",
+        "OVER", "PARTITION", "PRECEDING", "PRIMARY", "QUALIFY", "RANGE", "RECURSIVE",
+        "REFERENCES", "RENAME", "REPLACE", "RETURNING", "RIGHT", "ROLLUP", "ROW", "ROWS",
+        "SAFE_CAST", "SELECT", "SET", "SIMILAR", "SOME", "STRICT", "STRUCT", "TABLE",
+        "TEMP", "TEMPORARY", "THEN", "TIES", "TO", "TRUE", "TRY_CAST", "UNBOUNDED",
+        "UNION", "UNIQUE", "UNNEST", "UPDATE", "USING", "VALUES", "VIEW", "WHEN", "WHERE",
+        "WINDOW", "WITH", "WITHOUT", "ACTION", "ADD", "CASCADE", "CUBE", "GRANT",
+        "MATERIALIZED", "ORDINALITY", "PIVOT", "UNPIVOT",
+    ]
+    for kw in kws {
+        if std.text.eq_ignore_ascii_case(s, kw) { return true }
+    }
+    false
+}

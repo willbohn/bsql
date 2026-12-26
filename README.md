@@ -6,7 +6,7 @@ Targets Postgres, SQLite, Snowflake, and BigQuery, including dbt/Jinja repositor
 
 ## Status
 
-`0.1.0-dev`. This tree includes the CLI, a lossless SQL lexer, a fault-tolerant lossless CST parser, and a deterministic SQL/dbt formatter. Lint rules land in later v0.1 work.
+`0.1.0-dev`. This tree includes the CLI, a lossless SQL lexer, a fault-tolerant lossless CST parser, a deterministic SQL/dbt formatter, and a SQL/dbt lint rule engine with `--fix`.
 
 ## Usage
 
@@ -20,14 +20,17 @@ bsql --version
 Options:
 
 - `--dialect <postgres|sqlite|snowflake|bigquery>`
-- `--format <tty|diff|json|sarif>`
+- `--format <text|tty|diff|json|sarif>`
+- `--config <path>` — load `bsql.toml` (defaults to `./bsql.toml` when present)
 - `--check` — exit `1` when files would change or have findings
 - `--diff` — print a unified diff and exit `1` when files would change
 - `--fix` — apply safe lint fixes
 
 `bsql fmt` reprints SQL from the lossless CST. Files are rewritten in place only when the formatted text differs. `-` reads stdin and writes formatted SQL to stdout. `--check` does not modify files. `--diff` prints `--- <path>` / `+++ <path>` hunks. Comments, string literals, quoted identifiers, and dbt/Jinja tags are preserved. Empty or whitespace-only input formats to empty output.
 
-`lint` still parses arguments, loads each path (or stdin for `-` / no paths), and runs the lexer and CST parser. Unknown flags, missing flag values, invalid dialect/format, unknown subcommands, IO errors, and non-UTF-8 input exit `2`. Exit `1` is reserved for lint or format differences.
+`bsql lint` runs `BSQL000`–`BSQL012`. Default text output is `path:line:col: severity[RULE]: message`. `--format json` writes a JSON array. `--fix` applies non-overlapping safe edits (in place for files; fixed SQL on stdout for stdin). `-- noqa` on a line suppresses lint findings that start on that line; `-- noqa: BSQL001, BSQL006` suppresses only those codes. Blanket `-- noqa` does not hide `BSQL000` parse errors unless `BSQL000` is listed. `--format sarif` exits `2` until SARIF 2.1.0 lands in PR 6.
+
+`bsql.toml` keys: `dialect`, `max_line_length` (default `100`), `indent_width` (default `4`), `uppercase_keywords` (default `true`), `select_rules`, `exclude_rules`. CLI `--dialect` overrides config. Unknown flags, missing flag values, invalid dialect/format/config, unknown subcommands, IO errors, and non-UTF-8 input exit `2`. Findings exit `1`.
 
 ## Development
 
